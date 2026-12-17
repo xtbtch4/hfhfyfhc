@@ -37,6 +37,7 @@ class WarpPreferencesStore(
         val CUSTOM_DNS_IP = stringPreferencesKey("custom_dns_ip")
         val MTU = intPreferencesKey("mtu")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
+        val DPI_BYPASS = booleanPreferencesKey("dpi_bypass")
         val FAVORITE_IDS = stringSetPreferencesKey("favorite_server_ids")
         val CUSTOM_SERVERS_JSON = stringPreferencesKey("custom_servers_json")
 
@@ -71,6 +72,7 @@ class WarpPreferencesStore(
             customDnsIp = prefs[Keys.CUSTOM_DNS_IP] ?: "9.9.9.9",
             mtu = prefs[Keys.MTU] ?: 1280,
             bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
+            dpiBypass = prefs[Keys.DPI_BYPASS] ?: true,
             favoriteServerIds = prefs[Keys.FAVORITE_IDS] ?: emptySet(),
             customServers = customServers
         )
@@ -120,6 +122,10 @@ class WarpPreferencesStore(
 
     suspend fun setBypassLan(enabled: Boolean) {
         context.warpDataStore.edit { it[Keys.BYPASS_LAN] = enabled }
+    }
+
+    suspend fun setDpiBypass(enabled: Boolean) {
+        context.warpDataStore.edit { it[Keys.DPI_BYPASS] = enabled }
     }
 
     suspend fun toggleFavorite(serverId: String) {

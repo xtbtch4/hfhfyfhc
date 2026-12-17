@@ -34,8 +34,8 @@ class WarpTunnelManager(
         credentials: WarpAccountCredentials,
         settings: WarpSettings
     ): Result<Unit> {
-        if (!server.isCustom && !credentials.isProvisioned) {
-            val err = "Не найдены ключи WARP. Выполните регистрацию профиля."
+        if (!server.isCustom && !credentials.isRegisteredWithCloudflare) {
+            val err = "Профиль WARP ещё не зарегистрирован в Cloudflare API. Нажмите «Новые ключи» или проверьте доступ в интернет."
             _state.value = TunnelConnectionState.Error(err)
             return Result.failure(IllegalStateException(err))
         }

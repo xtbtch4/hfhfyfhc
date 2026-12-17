@@ -298,6 +298,7 @@ fun WarpGateApp(
                                 onUpdateCustomDnsIp = viewModel::updateCustomDnsIp,
                                 onUpdateMtu = viewModel::updateMtu,
                                 onToggleBypassLan = viewModel::toggleBypassLan,
+                                onToggleDpiBypass = viewModel::toggleDpiBypass,
                                 onReprovisionKeys = viewModel::reprovisionWarpKeys,
                                 onApplyWarpPlusKey = viewModel::applyWarpPlusKey,
                                 onRefreshTrace = viewModel::refreshTrace,

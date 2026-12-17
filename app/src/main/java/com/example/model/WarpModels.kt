@@ -101,6 +101,9 @@ data class WarpAccountCredentials(
     val isProvisioned: Boolean
         get() = privateKey.isNotBlank() && publicKey.isNotBlank() && peerPublicKey.isNotBlank()
 
+    val isRegisteredWithCloudflare: Boolean
+        get() = isProvisioned && accountId.isNotBlank() && accountType != "offline_key"
+
     companion object {
         const val CLOUDFLARE_WARP_PUBLIC_KEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
     }
@@ -141,6 +144,7 @@ data class WarpSettings(
     val customDnsIp: String = "9.9.9.9",
     val mtu: Int = 1280,
     val bypassLan: Boolean = true,
+    val dpiBypass: Boolean = true,
     val favoriteServerIds: Set<String> = emptySet(),
     val customServers: List<CountryServer> = emptyList()
 ) {

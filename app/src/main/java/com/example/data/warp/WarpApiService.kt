@@ -116,7 +116,28 @@ interface WarpApiService {
 
     companion object {
         fun create(moshi: com.squareup.moshi.Moshi): WarpApiService {
+            val fallbackDns = object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> {
+                    return try {
+                        okhttp3.Dns.SYSTEM.lookup(hostname)
+                    } catch (e: Exception) {
+                        when (hostname.lowercase()) {
+                            "api.cloudflareclient.com" -> listOf(
+                                java.net.InetAddress.getByName("162.159.137.105"),
+                                java.net.InetAddress.getByName("162.159.138.105")
+                            )
+                            "www.cloudflare.com", "cloudflare.com" -> listOf(
+                                java.net.InetAddress.getByName("104.16.132.229"),
+                                java.net.InetAddress.getByName("104.16.133.229")
+                            )
+                            else -> throw e
+                        }
+                    }
+                }
+            }
+
             val client = OkHttpClient.Builder()
+                .dns(fallbackDns)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(12, TimeUnit.SECONDS)
                 .writeTimeout(10, TimeUnit.SECONDS)

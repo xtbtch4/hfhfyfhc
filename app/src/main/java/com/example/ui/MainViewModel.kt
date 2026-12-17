@@ -180,14 +180,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarEvents.tryEmit("Выберите сервер подключения")
                 return@launch
             }
-            if (!server.isCustom && !state.credentials.isProvisioned) {
-                repository.ensureProvisioned()
+            var effectiveCreds = state.credentials
+            if (!server.isCustom && !effectiveCreds.isRegisteredWithCloudflare) {
+                val reg = repository.ensureProvisioned()
+                val provisioned = reg.getOrNull()
+                if (provisioned == null) {
+                    _snackbarEvents.tryEmit(
+                        reg.exceptionOrNull()?.message
+                            ?: "Не удалось зарегистрировать профиль WARP"
+                    )
+                    return@launch
+                }
+                effectiveCreds = provisioned
             }
-            val latestCreds = uiState.value.credentials
             val latestSettings = uiState.value.settings
-            val result = tunnelManager.connect(server, latestCreds, latestSettings)
+            val result = tunnelManager.connect(server, effectiveCreds, latestSettings)
             if (result.isSuccess) {
-                delay(1200)
+                delay(2000)
                 repository.refreshCloudflareTrace()
             }
         }
@@ -283,13 +292,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleDpiBypass(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsStore.setDpiBypass(enabled)
+        }
+    }
+
     fun reprovisionWarpKeys() {
         viewModelScope.launch {
             val result = repository.registerNewWarpProfile()
             if (result.isSuccess) {
                 _snackbarEvents.tryEmit("Ключи WARP успешно перевыпущены")
             } else {
-                _snackbarEvents.tryEmit("Создан локальный ключ (API Cloudflare недоступен)")
+                _snackbarEvents.tryEmit(
+                    result.exceptionOrNull()?.message
+                        ?: "Не удалось перевыпустить ключи WARP"
+                )
             }
         }
     }

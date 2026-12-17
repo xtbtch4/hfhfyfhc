@@ -92,6 +92,7 @@ fun SettingsScreen(
     onUpdateCustomDnsIp: (String) -> Unit,
     onUpdateMtu: (Int) -> Unit,
     onToggleBypassLan: (Boolean) -> Unit,
+    onToggleDpiBypass: (Boolean) -> Unit,
     onReprovisionKeys: () -> Unit,
     onApplyWarpPlusKey: (String) -> Unit,
     onRefreshTrace: () -> Unit,
@@ -370,6 +371,35 @@ fun SettingsScreen(
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = TunnelEmerald
+                        )
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // DPI Bypass Switch
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Маскировка WARP (обход DPI)",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Отправляет маскирующие UDP-пакеты и пробует резервные порты при рукопожатии",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = uiState.settings.dpiBypass,
+                        onCheckedChange = onToggleDpiBypass,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = WarpAmber
                         )
                     )
                 }

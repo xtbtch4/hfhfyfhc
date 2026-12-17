@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 class WarpRepository(
     private val apiService: WarpApiService,
@@ -43,7 +44,7 @@ class WarpRepository(
 
     suspend fun ensureProvisioned(): Result<WarpAccountCredentials> = withContext(Dispatchers.IO) {
         val current = prefsStore.credentialsFlow.first()
-        if (current.isProvisioned && current.accountId.isNotBlank()) {
+        if (current.isRegisteredWithCloudflare) {
             return@withContext Result.success(current)
         }
         registerNewWarpProfile()
@@ -54,7 +55,9 @@ class WarpRepository(
         _registrationError.value = null
         try {
             val (privKey, pubKey) = WireGuardConfigBuilder.generateKeyPair()
-            val tos = DateTimeFormatter.ISO_INSTANT.format(Instant.now())
+            val tos = DateTimeFormatter.ISO_INSTANT.format(
+                Instant.now().truncatedTo(ChronoUnit.MILLIS)
+            )
             val response = apiService.registerDevice(
                 WarpRegisterRequest(
                     key = pubKey,
@@ -82,22 +85,7 @@ class WarpRepository(
             prefsStore.saveCredentials(creds)
             Result.success(creds)
         } catch (e: Exception) {
-            // Fallback: store locally generated WireGuard keypair with standard Cloudflare peer key
-            // if Cloudflare API is temporarily unreachable, while reporting the status cleanly.
-            val current = prefsStore.credentialsFlow.first()
-            if (!current.isProvisioned) {
-                val (privKey, pubKey) = WireGuardConfigBuilder.generateKeyPair()
-                val localOnly = WarpAccountCredentials(
-                    privateKey = privKey,
-                    publicKey = pubKey,
-                    peerPublicKey = WarpAccountCredentials.CLOUDFLARE_WARP_PUBLIC_KEY,
-                    addressV4 = "172.16.0.2/32",
-                    accountType = "offline_key",
-                    registeredAtMillis = System.currentTimeMillis()
-                )
-                prefsStore.saveCredentials(localOnly)
-            }
-            val msg = "Не удалось зарегистрировать профиль WARP в Cloudflare API: ${e.localizedMessage ?: "ошибка сети"}"
+            val msg = "Нет связи с API регистрации Cloudflare WARP: ${e.localizedMessage ?: "ошибка сети"}"
             _registrationError.value = msg
             Result.failure(IllegalStateException(msg, e))
         } finally {
