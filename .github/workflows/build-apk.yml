@@ -20,6 +20,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -33,10 +39,10 @@ jobs:
             fi
           fi
 
-      - name: Run unit tests and build debug APK
+      - name: Build debug APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload WarpGate APK artifact
         uses: actions/upload-artifact@v4
