@@ -21,7 +21,7 @@ class WarpConfigBuilderTest {
             addressV4 = "172.16.0.2/32",
             addressV6 = "2606:4700:110::2/128"
         )
-        val server = ServerCatalog.builtInServers().first { it.countryCode == "DE" }
+        val server = ServerCatalog.builtInServers().first()
         val settings = WarpSettings(
             selectedPort = 2408,
             tunnelMode = WarpTunnelMode.FULL_WARP,
@@ -44,7 +44,7 @@ class WarpConfigBuilderTest {
     fun buildConfigText_dnsOnlyModeLimitsAllowedIps() {
         val (priv, pub) = WireGuardConfigBuilder.generateKeyPair()
         val creds = WarpAccountCredentials(privateKey = priv, publicKey = pub)
-        val server = ServerCatalog.builtInServers().first { it.countryCode == "NL" }
+        val server = ServerCatalog.builtInServers()[1]
         val settings = WarpSettings(
             selectedPort = 4500,
             tunnelMode = WarpTunnelMode.DNS_ONLY,

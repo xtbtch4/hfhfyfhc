@@ -72,7 +72,7 @@ class WarpPreferencesStore(
             customDnsIp = prefs[Keys.CUSTOM_DNS_IP] ?: "9.9.9.9",
             mtu = prefs[Keys.MTU] ?: 1280,
             bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
-            dpiBypass = prefs[Keys.DPI_BYPASS] ?: true,
+            dpiBypass = prefs[Keys.DPI_BYPASS] ?: false,
             favoriteServerIds = prefs[Keys.FAVORITE_IDS] ?: emptySet(),
             customServers = customServers
         )

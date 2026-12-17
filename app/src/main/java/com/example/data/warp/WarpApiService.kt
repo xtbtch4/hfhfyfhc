@@ -118,7 +118,7 @@ interface WarpApiService {
         fun create(moshi: com.squareup.moshi.Moshi): WarpApiService {
             val fallbackDns = object : okhttp3.Dns {
                 override fun lookup(hostname: String): List<java.net.InetAddress> {
-                    return try {
+                    val resolved = try {
                         okhttp3.Dns.SYSTEM.lookup(hostname)
                     } catch (e: Exception) {
                         when (hostname.lowercase()) {
@@ -133,6 +133,7 @@ interface WarpApiService {
                             else -> throw e
                         }
                     }
+                    return resolved.sortedBy { it is java.net.Inet6Address }
                 }
             }
 

@@ -167,6 +167,31 @@ class WireGuardCryptoTest {
         assertArrayEquals(replyIp, initDecrypted)
     }
 
+    @Test
+    fun blake2s_keyedMacAndHmac_matchStandardVectors() {
+        val k = "mac1----".toByteArray(Charsets.US_ASCII) + ByteArray(32) { it.toByte() }
+        val mac1Key = Blake2s.hash(k, 32)
+        val msg = ByteArray(116) { it.toByte() }
+        val mac1 = Blake2s.hash(msg, 16, key = mac1Key)
+        assertArrayEquals(hexToBytes("3a7d1b865f062f4af4677f1d88d7ea74"), mac1)
+
+        val hmac = Blake2s.hmac("key".toByteArray(), "data".toByteArray())
+        assertArrayEquals(
+            hexToBytes("84f646acda0776ee848b7f9dc5771c7d8cf023999c0c3dd84dc78636a146e805"),
+            hmac
+        )
+    }
+
+    @Test
+    fun curve25519_matchesRfc7748Vector() {
+        val alicePriv = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        val bobPub = hexToBytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+        val expectedShared = hexToBytes("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        val out = ByteArray(32)
+        Curve25519.eval(out, 0, alicePriv, bobPub)
+        assertArrayEquals(expectedShared, out)
+    }
+
     private fun hexToBytes(hex: String): ByteArray {
         return ByteArray(hex.length / 2) { i ->
             hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()

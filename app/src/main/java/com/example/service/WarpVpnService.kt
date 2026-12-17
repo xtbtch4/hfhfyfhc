@@ -42,6 +42,7 @@ import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class WarpVpnService : VpnService() {
 
@@ -132,17 +133,11 @@ class WarpVpnService : VpnService() {
                 }
                 val peerPubKey = Key.fromBase64(peerPubKeyB64)
 
-                val reserved = if (!server.isCustom && credentials.clientIdBase64.isNotBlank()) {
-                    WireGuardSession.decodeReservedClientId(credentials.clientIdBase64)
-                } else {
-                    ByteArray(3)
-                }
-
-                val session = WireGuardSession(
+                val initialSession = WireGuardSession(
                     localPrivateKey = localPrivKey.bytes,
                     localPublicKey = localPubKey.bytes,
                     peerPublicKey = peerPubKey.bytes,
-                    reservedBytes = reserved
+                    reservedBytes = ByteArray(3)
                 )
 
                 val candidateIps = if (server.isCustom) {
@@ -164,47 +159,56 @@ class WarpVpnService : VpnService() {
                 var effectiveIp = server.endpointIp
                 var lastSentMac1 = ByteArray(16)
 
+                val passes = if (settings.dpiBypass && !server.isCustom) {
+                    listOf(false, true)
+                } else {
+                    listOf(false)
+                }
+
                 // Phase 1: Complete WireGuard Noise_IKpsk2 handshake BEFORE creating TUN
-                outer@ for ((ipIdx, ipHost) in candidateIps.withIndex()) {
-                    if (!isActive) break
-                    val resolvedAddr = runCatching { InetAddress.getByName(ipHost) }.getOrNull() ?: continue
-                    val portsForIp = if (ipIdx == 0) primaryPorts else alternatePorts
-                    val perPortTimeout = when {
-                        server.isCustom -> 3500L
-                        ipIdx == 0 -> 1500L
-                        else -> 1200L
-                    }
-
-                    for (port in portsForIp) {
+                outer@ for (useDpiPadding in passes) {
+                    for ((ipIdx, ipHost) in candidateIps.withIndex()) {
                         if (!isActive) break@outer
-                        val ch = DatagramChannel.open()
-                        ch.configureBlocking(false)
-                        protect(ch.socket())
-                        ch.connect(InetSocketAddress(resolvedAddr, port))
-
-                        if (settings.dpiBypass && !server.isCustom) {
-                            sendDpiPaddingPackets(ch)
+                        if (useDpiPadding && ipIdx > 1) break
+                        val resolvedAddr = runCatching { InetAddress.getByName(ipHost) }.getOrNull() ?: continue
+                        val portsForIp = if (ipIdx == 0) primaryPorts else alternatePorts
+                        val perPortTimeout = when {
+                            server.isCustom -> 3500L
+                            ipIdx == 0 -> 1500L
+                            else -> 1200L
                         }
 
-                        val handshakeOk = performHandshakeWithTimeout(
-                            channel = ch,
-                            session = session,
-                            timeoutMs = perPortTimeout,
-                            onMac1 = { mac1 -> lastSentMac1 = mac1 }
-                        )
+                        for (port in portsForIp) {
+                            if (!isActive) break@outer
+                            val ch = DatagramChannel.open()
+                            ch.configureBlocking(false)
+                            protect(ch.socket())
+                            ch.connect(InetSocketAddress(resolvedAddr, port))
 
-                        if (handshakeOk) {
-                            connectedChannel = ch
-                            effectivePort = port
-                            effectiveIp = ipHost
-                            break@outer
-                        } else {
-                            runCatching { ch.close() }
+                            if (useDpiPadding) {
+                                sendDpiPaddingPackets(ch)
+                            }
+
+                            val handshakeOk = performHandshakeWithTimeout(
+                                channel = ch,
+                                session = initialSession,
+                                timeoutMs = perPortTimeout,
+                                onMac1 = { mac1 -> lastSentMac1 = mac1 }
+                            )
+
+                            if (handshakeOk) {
+                                connectedChannel = ch
+                                effectivePort = port
+                                effectiveIp = ipHost
+                                break@outer
+                            } else {
+                                runCatching { ch.close() }
+                            }
                         }
                     }
                 }
 
-                if (connectedChannel == null || !session.isEstablished) {
+                if (connectedChannel == null || !initialSession.isEstablished) {
                     tunnelManager.publishState(
                         TunnelConnectionState.Error(
                             "Сервер ${server.endpointIp} не ответил на рукопожатие WireGuard. Проверьте сеть, смените порт или добавьте свой WG-конфиг."
@@ -230,6 +234,10 @@ class WarpVpnService : VpnService() {
                 latestHandshakeMillis = System.currentTimeMillis()
                 connectedAtMillis = latestHandshakeMillis
 
+                val activeSessionRef = AtomicReference(initialSession)
+                val previousSessionRef = AtomicReference<WireGuardSession?>(null)
+                val pendingRekeyRef = AtomicReference<WireGuardSession?>(null)
+
                 promoteToForeground(
                     buildNotification(
                         title = "WarpGate: $serverTitle",
@@ -246,16 +254,33 @@ class WarpVpnService : VpnService() {
                     )
                 )
 
-                // Keepalive + Rekey loop
+                // Keepalive (25s) + Rekey (120s) loop
                 val keepaliveJob = launch {
                     while (isActive) {
                         delay(25_000L)
-                        if (session.isEstablished) {
-                            val keepalive = session.encryptDataPacket(ByteArray(0))
+                        val cur = activeSessionRef.get()
+                        if (cur.isEstablished) {
+                            val keepalive = cur.encryptDataPacket(ByteArray(0))
                             if (keepalive != null) {
                                 runCatching {
                                     connectedChannel.write(ByteBuffer.wrap(keepalive))
                                     txBytes.addAndGet(keepalive.size.toLong())
+                                }
+                            }
+                        }
+                        if (System.currentTimeMillis() - latestHandshakeMillis >= 120_000L && pendingRekeyRef.get() == null) {
+                            val rekey = WireGuardSession(
+                                localPrivateKey = localPrivKey.bytes,
+                                localPublicKey = localPubKey.bytes,
+                                peerPublicKey = peerPubKey.bytes,
+                                reservedBytes = ByteArray(3)
+                            )
+                            if (pendingRekeyRef.compareAndSet(null, rekey)) {
+                                val initPacket = rekey.createInitiationPacket()
+                                lastSentMac1 = initPacket.copyOfRange(116, 132)
+                                runCatching {
+                                    connectedChannel.write(ByteBuffer.wrap(initPacket))
+                                    txBytes.addAndGet(initPacket.size.toLong())
                                 }
                             }
                         }
@@ -277,20 +302,29 @@ class WarpVpnService : VpnService() {
 
                         when (packet[0].toInt() and 0xFF) {
                             WireGuardSession.TYPE_RESPONSE -> {
-                                if (session.consumeHandshakeResponse(packet)) {
+                                val rekey = pendingRekeyRef.get()
+                                val current = activeSessionRef.get()
+                                if (rekey != null && rekey.consumeHandshakeResponse(packet)) {
+                                    previousSessionRef.set(current)
+                                    activeSessionRef.set(rekey)
+                                    pendingRekeyRef.set(null)
+                                    latestHandshakeMillis = System.currentTimeMillis()
+                                } else if (current.consumeHandshakeResponse(packet)) {
                                     latestHandshakeMillis = System.currentTimeMillis()
                                 }
                             }
                             WireGuardSession.TYPE_COOKIE_REPLY -> {
-                                if (session.consumeCookieReply(packet, lastSentMac1)) {
-                                    val initPacket = session.createInitiationPacket()
+                                val target = pendingRekeyRef.get() ?: activeSessionRef.get()
+                                if (target.consumeCookieReply(packet, lastSentMac1)) {
+                                    val initPacket = target.createInitiationPacket()
                                     lastSentMac1 = initPacket.copyOfRange(116, 132)
                                     connectedChannel.write(ByteBuffer.wrap(initPacket))
                                     txBytes.addAndGet(initPacket.size.toLong())
                                 }
                             }
                             WireGuardSession.TYPE_DATA -> {
-                                val ipPacket = session.decryptDataPacket(packet)
+                                val ipPacket = activeSessionRef.get().decryptDataPacket(packet)
+                                    ?: previousSessionRef.get()?.decryptDataPacket(packet)
                                 if (ipPacket != null && ipPacket.isNotEmpty()) {
                                     tunOut.write(ipPacket)
                                 }
@@ -307,7 +341,7 @@ class WarpVpnService : VpnService() {
                         val len = tunIn.read(buf)
                         if (len <= 0) continue
                         val rawIp = buf.copyOfRange(0, len)
-                        val wgPacket = session.encryptDataPacket(rawIp) ?: continue
+                        val wgPacket = activeSessionRef.get().encryptDataPacket(rawIp) ?: continue
                         connectedChannel.write(ByteBuffer.wrap(wgPacket))
                         txBytes.addAndGet(wgPacket.size.toLong())
                     }

@@ -123,12 +123,12 @@ fun ServersScreen(
             ) {
                 Column {
                     Text(
-                        text = "Серверы по странам",
+                        text = "Узлы WARP и страны",
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "${uiState.servers.size} узлов WARP и WireGuard",
+                        text = "${uiState.servers.size} узлов (WARP Anycast + свои .conf)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -168,7 +168,7 @@ fun ServersScreen(
             OutlinedTextField(
                 value = uiState.searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Поиск страны, города или кода (DE, FRA)...") },
+                placeholder = { Text("Поиск узла, страны или IP...") },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Search,
@@ -317,7 +317,7 @@ fun ServersScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Встроенные узлы WARP используют сеть Cloudflare Anycast. Для жёсткого выхода через конкретную страну добавьте свой WireGuard/WARP-конфиг кнопкой «+».",
+                                    text = "Cloudflare WARP использует Anycast: все встроенные узлы всегда выходят через ближайший к вам дата-центр Cloudflare (сам WARP не меняет страну). Для выхода через нужную страну добавьте её WireGuard .conf кнопкой «+».",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

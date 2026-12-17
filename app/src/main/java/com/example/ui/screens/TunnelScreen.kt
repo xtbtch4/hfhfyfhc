@@ -255,7 +255,12 @@ fun TunnelScreen(
             val subtitleText = when (connState) {
                 is TunnelConnectionState.Connected -> {
                     val elapsedSec = ((nowMillis - connState.connectedAtMillis) / 1000L).coerceAtLeast(0L)
-                    "Сессия ${formatDuration(elapsedSec)} · UDP :${connState.effectivePort}"
+                    val exitLoc = if (uiState.traceResult.countryCode != "—") {
+                        " · Выход ${uiState.traceResult.countryCode} (${uiState.traceResult.colo})"
+                    } else {
+                        ""
+                    }
+                    "Сессия ${formatDuration(elapsedSec)} · UDP :${connState.effectivePort}$exitLoc"
                 }
                 is TunnelConnectionState.Connecting ->
                     "Рукопожатие WireGuard с ${connState.server.cityNameRu}..."
@@ -359,9 +364,10 @@ fun TunnelScreen(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = if (activeServer != null) {
-                                "${activeServer.cityNameRu} (${activeServer.iataCode}) · ${activeServer.endpointIp}"
+                                val kind = if (activeServer.isCustom) "Свой WG" else "WARP Anycast"
+                                "$kind · ${activeServer.cityNameRu} (${activeServer.iataCode}) · ${activeServer.endpointIp}"
                             } else {
-                                "Нажмите, чтобы выбрать страну"
+                                "Нажмите, чтобы выбрать узел"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

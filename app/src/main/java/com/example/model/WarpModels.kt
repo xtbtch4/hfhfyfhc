@@ -4,11 +4,9 @@ import com.squareup.moshi.JsonClass
 
 enum class ServerRegion(val labelRu: String) {
     ALL("Все"),
+    WARP_ANYCAST("WARP Anycast"),
     FAVORITES("Избранные"),
-    EUROPE("Европа"),
-    AMERICAS("Америка"),
-    ASIA("Азия"),
-    CUSTOM("Мои")
+    CUSTOM("Мои страны (.conf)")
 }
 
 enum class WarpDnsMode(
@@ -144,7 +142,7 @@ data class WarpSettings(
     val customDnsIp: String = "9.9.9.9",
     val mtu: Int = 1280,
     val bypassLan: Boolean = true,
-    val dpiBypass: Boolean = true,
+    val dpiBypass: Boolean = false,
     val favoriteServerIds: Set<String> = emptySet(),
     val customServers: List<CountryServer> = emptyList()
 ) {

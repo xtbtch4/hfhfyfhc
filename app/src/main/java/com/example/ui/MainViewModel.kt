@@ -144,6 +144,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.refreshCloudflareTrace()
         }
+        viewModelScope.launch {
+            var wasConnected = false
+            tunnelManager.state.collect { state ->
+                when (state) {
+                    is TunnelConnectionState.Connected -> {
+                        if (!wasConnected) {
+                            wasConnected = true
+                            delay(700)
+                            val first = repository.refreshCloudflareTrace()
+                            if (first.errorMessage != null) {
+                                delay(1500)
+                                repository.refreshCloudflareTrace()
+                            }
+                        }
+                    }
+                    TunnelConnectionState.Disconnected -> {
+                        if (wasConnected) {
+                            wasConnected = false
+                            delay(400)
+                            repository.refreshCloudflareTrace()
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
     }
 
     fun onToggleConnection(requestVpnConsent: () -> Unit) {
@@ -194,11 +220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 effectiveCreds = provisioned
             }
             val latestSettings = uiState.value.settings
-            val result = tunnelManager.connect(server, effectiveCreds, latestSettings)
-            if (result.isSuccess) {
-                delay(2000)
-                repository.refreshCloudflareTrace()
-            }
+            tunnelManager.connect(server, effectiveCreds, latestSettings)
         }
     }
 
