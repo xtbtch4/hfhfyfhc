@@ -1,0 +1,6 @@
+{
+  "name": "WarpGate",
+  "description": "VPN-клиент на базе Cloudflare WARP и WireGuard с выбором серверов в разных странах, сканером задержек и гибкой маршрутизацией.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

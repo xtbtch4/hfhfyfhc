@@ -1,0 +1,419 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.WarpApplication
+import com.example.data.warp.WireGuardConfigBuilder
+import com.example.model.CloudflareTraceResult
+import com.example.model.CountryServer
+import com.example.model.ServerRegion
+import com.example.model.TunnelConnectionState
+import com.example.model.WarpAccountCredentials
+import com.example.model.WarpDnsMode
+import com.example.model.WarpSettings
+import com.example.model.WarpTunnelMode
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+data class WarpUiState(
+    val settings: WarpSettings = WarpSettings(),
+    val credentials: WarpAccountCredentials = WarpAccountCredentials(),
+    val connectionState: TunnelConnectionState = TunnelConnectionState.Disconnected,
+    val servers: List<CountryServer> = emptyList(),
+    val effectiveServer: CountryServer? = null,
+    val searchQuery: String = "",
+    val selectedRegion: ServerRegion = ServerRegion.ALL,
+    val isScanningPings: Boolean = false,
+    val traceResult: CloudflareTraceResult = CloudflareTraceResult(),
+    val isRegisteringProfile: Boolean = false,
+    val registrationError: String? = null
+) {
+    val isAutoSelected: Boolean
+        get() = settings.selectedServerId == WarpSettings.AUTO_SERVER_ID
+
+    val filteredServers: List<CountryServer>
+        get() {
+            val q = searchQuery.trim().lowercase()
+            return servers.filter { server ->
+                val regionMatch = when (selectedRegion) {
+                    ServerRegion.ALL -> true
+                    ServerRegion.FAVORITES -> server.id in settings.favoriteServerIds
+                    ServerRegion.CUSTOM -> server.isCustom
+                    else -> server.region == selectedRegion
+                }
+                val queryMatch = q.isBlank() ||
+                    server.countryNameRu.lowercase().contains(q) ||
+                    server.cityNameRu.lowercase().contains(q) ||
+                    server.iataCode.lowercase().contains(q) ||
+                    server.countryCode.lowercase().contains(q) ||
+                    server.endpointIp.contains(q)
+                regionMatch && queryMatch
+            }
+        }
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as WarpApplication
+    private val prefsStore = app.preferencesStore
+    private val repository = app.warpRepository
+    private val tunnelManager = app.tunnelManager
+
+    private val searchQuery = MutableStateFlow("")
+    private val selectedRegion = MutableStateFlow(ServerRegion.ALL)
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    private val builtInServers = repository.getBuiltInServers()
+
+    private val baseDataFlow = combine(
+        prefsStore.settingsFlow,
+        prefsStore.credentialsFlow,
+        repository.pings,
+        repository.probingIds,
+        tunnelManager.state
+    ) { settings, creds, pings, probing, connState ->
+        BaseSnapshot(settings, creds, pings, probing, connState)
+    }
+
+    private val metaDataFlow = combine(
+        searchQuery,
+        selectedRegion,
+        repository.traceResult,
+        repository.isRegistering,
+        repository.registrationError
+    ) { query, region, trace, registering, regErr ->
+        MetaSnapshot(query, region, trace, registering, regErr)
+    }
+
+    val uiState: StateFlow<WarpUiState> = combine(baseDataFlow, metaDataFlow) { base, meta ->
+        val enrichedServers = (builtInServers + base.settings.customServers).map { server ->
+            server.copy(
+                pingMs = base.pings[server.id],
+                isProbing = server.id in base.probing
+            )
+        }
+
+        val effectiveServer = if (base.settings.selectedServerId == WarpSettings.AUTO_SERVER_ID) {
+            enrichedServers
+                .filter { it.pingMs != null }
+                .minByOrNull { it.pingMs ?: Int.MAX_VALUE }
+                ?: enrichedServers.firstOrNull()
+        } else {
+            enrichedServers.find { it.id == base.settings.selectedServerId }
+                ?: enrichedServers.firstOrNull()
+        }
+
+        WarpUiState(
+            settings = base.settings,
+            credentials = base.creds,
+            connectionState = base.connState,
+            servers = enrichedServers,
+            effectiveServer = effectiveServer,
+            searchQuery = meta.query,
+            selectedRegion = meta.region,
+            isScanningPings = base.probing.isNotEmpty(),
+            traceResult = meta.trace,
+            isRegisteringProfile = meta.registering,
+            registrationError = meta.regErr
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = WarpUiState(servers = builtInServers, effectiveServer = builtInServers.firstOrNull())
+    )
+
+    init {
+        viewModelScope.launch {
+            repository.ensureProvisioned()
+        }
+        viewModelScope.launch {
+            repository.scanAllServers(builtInServers)
+        }
+        viewModelScope.launch {
+            repository.refreshCloudflareTrace()
+        }
+    }
+
+    fun onToggleConnection(requestVpnConsent: () -> Unit) {
+        val current = uiState.value.connectionState
+        if (current is TunnelConnectionState.Connected || current is TunnelConnectionState.Connecting) {
+            viewModelScope.launch {
+                tunnelManager.disconnect()
+                delay(400)
+                repository.refreshCloudflareTrace()
+            }
+            return
+        }
+
+        tunnelManager.clearError()
+        if (tunnelManager.needsVpnConsent()) {
+            requestVpnConsent()
+        } else {
+            connectNow()
+        }
+    }
+
+    fun onVpnConsentGranted() {
+        connectNow()
+    }
+
+    fun onVpnConsentDenied() {
+        _snackbarEvents.tryEmit("Разрешение VPN не выдано. Туннель не может быть запущен.")
+    }
+
+    private fun connectNow() {
+        viewModelScope.launch {
+            val state = uiState.value
+            val server = state.effectiveServer ?: run {
+                _snackbarEvents.tryEmit("Выберите сервер подключения")
+                return@launch
+            }
+            if (!server.isCustom && !state.credentials.isProvisioned) {
+                repository.ensureProvisioned()
+            }
+            val latestCreds = uiState.value.credentials
+            val latestSettings = uiState.value.settings
+            val result = tunnelManager.connect(server, latestCreds, latestSettings)
+            if (result.isSuccess) {
+                delay(1200)
+                repository.refreshCloudflareTrace()
+            }
+        }
+    }
+
+    fun selectServer(serverId: String) {
+        viewModelScope.launch {
+            prefsStore.setSelectedServer(serverId)
+            val wasConnected = uiState.value.connectionState is TunnelConnectionState.Connected
+            if (wasConnected) {
+                delay(150)
+                connectNow()
+            }
+        }
+    }
+
+    fun selectAutoServer() {
+        selectServer(WarpSettings.AUTO_SERVER_ID)
+    }
+
+    fun toggleFavorite(serverId: String) {
+        viewModelScope.launch {
+            prefsStore.toggleFavorite(serverId)
+        }
+    }
+
+    fun setSearchQuery(query: String) {
+        searchQuery.value = query
+    }
+
+    fun setRegionFilter(region: ServerRegion) {
+        selectedRegion.value = region
+    }
+
+    fun scanAllServers() {
+        viewModelScope.launch {
+            val list = uiState.value.servers
+            repository.scanAllServers(list)
+        }
+    }
+
+    fun scanSingleServer(server: CountryServer) {
+        viewModelScope.launch {
+            repository.scanSingleServer(server)
+        }
+    }
+
+    fun selectPort(port: Int) {
+        viewModelScope.launch {
+            prefsStore.setSelectedPort(port)
+            if (uiState.value.connectionState is TunnelConnectionState.Connected) {
+                delay(150)
+                connectNow()
+            }
+        }
+    }
+
+    fun selectTunnelMode(mode: WarpTunnelMode) {
+        viewModelScope.launch {
+            prefsStore.setTunnelMode(mode)
+            if (uiState.value.connectionState is TunnelConnectionState.Connected) {
+                delay(150)
+                connectNow()
+            }
+        }
+    }
+
+    fun selectDnsMode(mode: WarpDnsMode) {
+        viewModelScope.launch {
+            prefsStore.setDnsMode(mode)
+            if (uiState.value.connectionState is TunnelConnectionState.Connected) {
+                delay(150)
+                connectNow()
+            }
+        }
+    }
+
+    fun updateCustomDnsIp(ip: String) {
+        viewModelScope.launch {
+            prefsStore.setCustomDnsIp(ip)
+        }
+    }
+
+    fun updateMtu(mtu: Int) {
+        viewModelScope.launch {
+            prefsStore.setMtu(mtu)
+        }
+    }
+
+    fun toggleBypassLan(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsStore.setBypassLan(enabled)
+        }
+    }
+
+    fun reprovisionWarpKeys() {
+        viewModelScope.launch {
+            val result = repository.registerNewWarpProfile()
+            if (result.isSuccess) {
+                _snackbarEvents.tryEmit("Ключи WARP успешно перевыпущены")
+            } else {
+                _snackbarEvents.tryEmit("Создан локальный ключ (API Cloudflare недоступен)")
+            }
+        }
+    }
+
+    fun applyWarpPlusKey(licenseKey: String) {
+        viewModelScope.launch {
+            val result = repository.applyWarpPlusLicense(licenseKey)
+            result.fold(
+                onSuccess = {
+                    _snackbarEvents.tryEmit("Ключ WARP+ успешно активирован")
+                },
+                onFailure = { err ->
+                    _snackbarEvents.tryEmit(err.message ?: "Не удалось активировать ключ WARP+")
+                }
+            )
+        }
+    }
+
+    fun refreshTrace() {
+        viewModelScope.launch {
+            repository.refreshCloudflareTrace()
+        }
+    }
+
+    fun addCustomServerManual(
+        countryNameRu: String,
+        cityNameRu: String,
+        flagEmoji: String,
+        countryCode: String,
+        endpointIp: String,
+        port: Int,
+        peerPublicKey: String?
+    ) {
+        val cleanIp = endpointIp.trim()
+        if (cleanIp.isBlank()) {
+            _snackbarEvents.tryEmit("Укажите IP или домен сервера")
+            return
+        }
+        val code = countryCode.trim().uppercase().ifBlank { "WG" }.take(2)
+        val server = CountryServer(
+            id = "custom_${UUID.randomUUID().toString().take(8)}",
+            countryCode = code,
+            flagEmoji = flagEmoji.ifBlank { "🌐" },
+            countryNameRu = countryNameRu.trim().ifBlank { "Свой сервер" },
+            cityNameRu = cityNameRu.trim().ifBlank { cleanIp },
+            iataCode = code,
+            region = ServerRegion.CUSTOM,
+            endpointIp = cleanIp,
+            defaultPort = port.coerceIn(1, 65535),
+            isCustom = true,
+            customPublicKey = peerPublicKey?.trim()?.takeIf { it.isNotBlank() },
+            loadPercent = 10
+        )
+        viewModelScope.launch {
+            val updated = uiState.value.settings.customServers + server
+            prefsStore.saveCustomServers(updated)
+            prefsStore.setSelectedServer(server.id)
+            _snackbarEvents.tryEmit("Сервер ${server.countryNameRu} добавлен")
+            repository.scanSingleServer(server)
+        }
+    }
+
+    fun importCustomServerFromConf(
+        confText: String,
+        countryNameRu: String,
+        cityNameRu: String,
+        flagEmoji: String,
+        countryCode: String
+    ): Boolean {
+        val result = WireGuardConfigBuilder.parseCustomConfToServer(
+            confText = confText,
+            countryNameRu = countryNameRu,
+            cityNameRu = cityNameRu,
+            flagEmoji = flagEmoji,
+            countryCode = countryCode
+        )
+        return result.fold(
+            onSuccess = { server ->
+                viewModelScope.launch {
+                    val updated = uiState.value.settings.customServers + server
+                    prefsStore.saveCustomServers(updated)
+                    prefsStore.setSelectedServer(server.id)
+                    _snackbarEvents.tryEmit("Конфиг импортирован: ${server.countryNameRu}")
+                    repository.scanSingleServer(server)
+                }
+                true
+            },
+            onFailure = { err ->
+                _snackbarEvents.tryEmit(err.message ?: "Ошибка разбора .conf")
+                false
+            }
+        )
+    }
+
+    fun deleteCustomServer(serverId: String) {
+        viewModelScope.launch {
+            val updated = uiState.value.settings.customServers.filterNot { it.id == serverId }
+            prefsStore.saveCustomServers(updated)
+            if (uiState.value.settings.selectedServerId == serverId) {
+                prefsStore.setSelectedServer(WarpSettings.AUTO_SERVER_ID)
+            }
+            _snackbarEvents.tryEmit("Пользовательский сервер удалён")
+        }
+    }
+
+    fun buildConfigExportText(): String {
+        val state = uiState.value
+        val server = state.effectiveServer ?: builtInServers.first()
+        return WireGuardConfigBuilder.buildConfigText(state.credentials, server, state.settings)
+    }
+
+    private data class BaseSnapshot(
+        val settings: WarpSettings,
+        val creds: WarpAccountCredentials,
+        val pings: Map<String, Int?>,
+        val probing: Set<String>,
+        val connState: TunnelConnectionState
+    )
+
+    private data class MetaSnapshot(
+        val query: String,
+        val region: ServerRegion,
+        val trace: CloudflareTraceResult,
+        val registering: Boolean,
+        val regErr: String?
+    )
+}

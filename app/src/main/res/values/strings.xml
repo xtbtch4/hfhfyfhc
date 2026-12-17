@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">WarpGate</string>
+    <string name="notif_channel_name">Статус VPN-туннеля</string>
+    <string name="notif_channel_desc">Отображает активное подключение WarpGate и выбранную страну</string>
+    <string name="notif_action_disconnect">Отключить</string>
+    <string name="nav_tunnel">Туннель</string>
+    <string name="nav_servers">Серверы</string>
+    <string name="nav_settings">Настройки</string>
+</resources>
