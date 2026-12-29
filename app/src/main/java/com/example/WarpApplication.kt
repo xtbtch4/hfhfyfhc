@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import com.example.data.prefs.WarpPreferencesStore
 import com.example.data.servers.EndpointProber
+import com.example.data.vpnbook.VpnBookService
 import com.example.data.warp.WarpApiService
 import com.example.data.warp.WarpRepository
 import com.example.data.warp.WarpTunnelManager
@@ -23,6 +24,10 @@ class WarpApplication : Application() {
 
     val warpApiService: WarpApiService by lazy {
         WarpApiService.create(moshi)
+    }
+
+    val vpnBookService: VpnBookService by lazy {
+        VpnBookService(moshi)
     }
 
     val endpointProber: EndpointProber by lazy {

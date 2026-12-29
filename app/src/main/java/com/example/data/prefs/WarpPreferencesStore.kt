@@ -38,6 +38,7 @@ class WarpPreferencesStore(
         val MTU = intPreferencesKey("mtu")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
         val DPI_BYPASS = booleanPreferencesKey("dpi_bypass")
+        val AUTO_REFRESH_VPNBOOK = booleanPreferencesKey("auto_refresh_vpnbook")
         val FAVORITE_IDS = stringSetPreferencesKey("favorite_server_ids")
         val CUSTOM_SERVERS_JSON = stringPreferencesKey("custom_servers_json")
 
@@ -73,6 +74,7 @@ class WarpPreferencesStore(
             mtu = prefs[Keys.MTU] ?: 1280,
             bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
             dpiBypass = prefs[Keys.DPI_BYPASS] ?: false,
+            autoRefreshVpnBook = prefs[Keys.AUTO_REFRESH_VPNBOOK] ?: true,
             favoriteServerIds = prefs[Keys.FAVORITE_IDS] ?: emptySet(),
             customServers = customServers
         )
@@ -126,6 +128,10 @@ class WarpPreferencesStore(
 
     suspend fun setDpiBypass(enabled: Boolean) {
         context.warpDataStore.edit { it[Keys.DPI_BYPASS] = enabled }
+    }
+
+    suspend fun setAutoRefreshVpnBook(enabled: Boolean) {
+        context.warpDataStore.edit { it[Keys.AUTO_REFRESH_VPNBOOK] = enabled }
     }
 
     suspend fun toggleFavorite(serverId: String) {

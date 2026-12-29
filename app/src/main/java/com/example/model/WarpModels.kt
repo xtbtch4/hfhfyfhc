@@ -76,6 +76,9 @@ data class CountryServer(
     val customAddressV4: String? = null,
     val customAddressV6: String? = null,
     val customDns: String? = null,
+    val customPresharedKey: String? = null,
+    val sourceTag: String? = null,
+    val expiresAtMillis: Long? = null,
     val pingMs: Int? = null,
     val isProbing: Boolean = false,
     val loadPercent: Int = 35
@@ -143,6 +146,7 @@ data class WarpSettings(
     val mtu: Int = 1280,
     val bypassLan: Boolean = true,
     val dpiBypass: Boolean = false,
+    val autoRefreshVpnBook: Boolean = true,
     val favoriteServerIds: Set<String> = emptySet(),
     val customServers: List<CountryServer> = emptyList()
 ) {

@@ -231,12 +231,17 @@ class WarpVpnService : VpnService() {
                     com.wireguard.crypto.KeyPair(localPrivKey).publicKey
                 }
                 val peerPubKey = Key.fromBase64(peerPubKeyB64)
+                val presharedKeyBytes = server.customPresharedKey
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { Key.fromBase64(it).bytes }
+                    ?: ByteArray(32)
 
                 val initialSession = WireGuardSession(
                     localPrivateKey = localPrivKey.bytes,
                     localPublicKey = localPubKey.bytes,
                     peerPublicKey = peerPubKey.bytes,
-                    reservedBytes = ByteArray(3)
+                    reservedBytes = ByteArray(3),
+                    presharedKey = presharedKeyBytes
                 )
 
                 val candidateIps = if (server.isCustom) {
@@ -395,7 +400,8 @@ class WarpVpnService : VpnService() {
                                         localPrivateKey = localPrivKey.bytes,
                                         localPublicKey = localPubKey.bytes,
                                         peerPublicKey = peerPubKey.bytes,
-                                        reservedBytes = ByteArray(3)
+                                        reservedBytes = ByteArray(3),
+                                        presharedKey = presharedKeyBytes
                                     )
                                     if (pendingRekeyRef.compareAndSet(null, rekey)) {
                                         val initPacket = rekey.createInitiationPacket()

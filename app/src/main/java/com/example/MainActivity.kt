@@ -119,6 +119,7 @@ fun WarpGateApp(
     viewModel: MainViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val vpnBookState by viewModel.vpnBookState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -272,6 +273,7 @@ fun WarpGateApp(
                         composable(WarpDestination.Servers.route) {
                             ServersScreen(
                                 uiState = uiState,
+                                vpnBookState = vpnBookState,
                                 onSelectServer = { id ->
                                     viewModel.selectServer(id)
                                     navigateTo(WarpDestination.Tunnel)
@@ -284,9 +286,20 @@ fun WarpGateApp(
                                 onSearchQueryChange = viewModel::setSearchQuery,
                                 onRegionFilterChange = viewModel::setRegionFilter,
                                 onScanAll = viewModel::scanAllServers,
+                                onRefreshVpnBook = viewModel::refreshVpnBookCatalog,
+                                onSelectVpnBookPort = viewModel::selectVpnBookPort,
+                                onToggleAutoRefreshVpnBook = viewModel::toggleAutoRefreshVpnBook,
+                                onImportVpnBookConf = viewModel::importVpnBookConf,
                                 onAddCustomManual = viewModel::addCustomServerManual,
-                                onImportCustomConf = viewModel::importCustomServerFromConf,
-                                onDeleteCustomServer = viewModel::deleteCustomServer
+                                onImportCustomConf = { conf, country, city, flag, code ->
+                                    viewModel.importCustomServerFromConf(conf, country, city, flag, code)
+                                },
+                                onDeleteCustomServer = viewModel::deleteCustomServer,
+                                onShowMessage = { msg ->
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                }
                             )
                         }
 

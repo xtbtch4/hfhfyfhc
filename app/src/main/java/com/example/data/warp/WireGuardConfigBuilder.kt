@@ -78,6 +78,9 @@ object WireGuardConfigBuilder {
             appendLine()
             appendLine("[Peer]")
             appendLine("PublicKey = $peerPublicKey")
+            if (!server.customPresharedKey.isNullOrBlank()) {
+                appendLine("PresharedKey = ${server.customPresharedKey}")
+            }
             appendLine("AllowedIPs = $allowedIps")
             appendLine("Endpoint = $endpoint")
             appendLine("PersistentKeepalive = 25")
@@ -88,19 +91,79 @@ object WireGuardConfigBuilder {
         return Config.parse(BufferedReader(StringReader(configText)))
     }
 
+    fun looksLikeWireGuardConf(text: String): Boolean {
+        if (text.length < 30 || text.length > MAX_CONF_BYTES) return false
+        val lower = text.lowercase()
+        return lower.contains("[interface]") &&
+            lower.contains("[peer]") &&
+            lower.contains("endpoint") &&
+            lower.contains("publickey")
+    }
+
+    data class InferredLocation(
+        val countryCode: String,
+        val countryNameRu: String,
+        val cityNameRu: String,
+        val flagEmoji: String,
+        val isVpnBook: Boolean
+    )
+
+    fun inferLocationFromEndpoint(endpointHost: String, fallbackCode: String = "WG"): InferredLocation {
+        val host = endpointHost.trim().lowercase()
+        val isVpnBook = host.endsWith(".vpnbook.com") || host == "vpnbook.com"
+        val prefix = host.substringBefore(".").takeWhile { it.isLetter() }
+        val normalized = if (isVpnBook) {
+            when (prefix) {
+                "us" -> "US"
+                "ca" -> "CA"
+                "uk", "gb" -> "GB"
+                "de" -> "DE"
+                "fr" -> "FR"
+                "pl" -> "PL"
+                "nl" -> "NL"
+                "ch" -> "CH"
+                "sg" -> "SG"
+                "jp" -> "JP"
+                else -> fallbackCode.trim().uppercase().ifBlank { "WG" }.take(2)
+            }
+        } else {
+            fallbackCode.trim().uppercase().ifBlank { "WG" }.take(2)
+        }
+        return when (normalized) {
+            "US" -> InferredLocation("US", "США", host, "🇺🇸", isVpnBook)
+            "CA" -> InferredLocation("CA", "Канада", host, "🇨🇦", isVpnBook)
+            "GB", "UK" -> InferredLocation("GB", "Великобритания", host, "🇬🇧", isVpnBook)
+            "DE" -> InferredLocation("DE", "Германия", host, "🇩🇪", isVpnBook)
+            "FR" -> InferredLocation("FR", "Франция", host, "🇫🇷", isVpnBook)
+            "PL" -> InferredLocation("PL", "Польша", host, "🇵🇱", isVpnBook)
+            "NL" -> InferredLocation("NL", "Нидерланды", host, "🇳🇱", isVpnBook)
+            "CH" -> InferredLocation("CH", "Швейцария", host, "🇨🇭", isVpnBook)
+            "SG" -> InferredLocation("SG", "Сингапур", host, "🇸🇬", isVpnBook)
+            "JP" -> InferredLocation("JP", "Япония", host, "🇯🇵", isVpnBook)
+            "FI" -> InferredLocation("FI", "Финляндия", host, "🇫🇮", isVpnBook)
+            else -> InferredLocation(normalized, "Пользовательский", host, "🌐", isVpnBook)
+        }
+    }
+
     fun parseCustomConfToServer(
         confText: String,
-        countryNameRu: String,
-        cityNameRu: String,
-        flagEmoji: String,
-        countryCode: String
+        countryNameRu: String = "",
+        cityNameRu: String = "",
+        flagEmoji: String = "",
+        countryCode: String = "",
+        sourceTag: String? = null,
+        expiresAtMillis: Long? = null
     ): Result<CountryServer> = runCatching {
+        require(confText.isNotBlank()) { "Конфигурация .conf пуста" }
+        require(confText.length <= MAX_CONF_BYTES) { "Файл .conf слишком большой" }
+
         val lines = confText.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
         var privateKey = ""
         var addressV4 = ""
         var addressV6 = ""
         var dns = ""
         var publicKey = ""
+        var presharedKey = ""
         var endpoint = ""
 
         var section = ""
@@ -124,6 +187,7 @@ object WireGuardConfigBuilder {
                     } else if (section == "peer") {
                         when (key) {
                             "publickey" -> publicKey = value
+                            "presharedkey" -> presharedKey = value
                             "endpoint" -> endpoint = value
                         }
                     }
@@ -135,20 +199,36 @@ object WireGuardConfigBuilder {
         val endpointIp = endpoint.substringBeforeLast(":").removeSurrounding("[", "]").trim()
         val port = endpoint.substringAfterLast(":").trim().toIntOrNull()
             ?: throw IllegalArgumentException("Некорректный порт в Endpoint")
-        require(endpointIp.isNotBlank()) { "Пустой IP/хост Endpoint" }
+        require(port in 1..65535) { "Порт в Endpoint должен быть от 1 до 65535" }
+        require(endpointIp.isNotBlank() && !endpointIp.any { it.isWhitespace() || it == '/' || it == '@' }) {
+            "Некорректный IP или хост Endpoint"
+        }
 
         // Validate config syntax using WireGuard Config.parse if privateKey & publicKey are present
         if (privateKey.isNotBlank() && publicKey.isNotBlank()) {
             parseToWireGuardConfig(confText)
         }
 
-        val normalizedCode = countryCode.trim().uppercase().ifBlank { "WG" }.take(2)
+        val inferred = inferLocationFromEndpoint(endpointIp, countryCode)
+        val effectiveSource = sourceTag ?: if (inferred.isVpnBook) SOURCE_VPNBOOK else null
+        val effectiveExpiry = expiresAtMillis ?: if (effectiveSource == SOURCE_VPNBOOK) {
+            System.currentTimeMillis() + VPNBOOK_DEFAULT_TTL_MS
+        } else {
+            null
+        }
+        val normalizedCode = countryCode.trim().uppercase().ifBlank { inferred.countryCode }.take(2)
+        val effectiveCountry = countryNameRu.trim().ifBlank { inferred.countryNameRu }
+        val effectiveCity = cityNameRu.trim().ifBlank {
+            if (effectiveSource == SOURCE_VPNBOOK) endpointIp else inferred.cityNameRu
+        }
+        val effectiveFlag = flagEmoji.trim().ifBlank { inferred.flagEmoji }
+
         CountryServer(
             id = "custom_${UUID.randomUUID().toString().take(8)}",
             countryCode = normalizedCode,
-            flagEmoji = flagEmoji.ifBlank { "🌐" },
-            countryNameRu = countryNameRu.trim().ifBlank { "Пользовательский" },
-            cityNameRu = cityNameRu.trim().ifBlank { endpointIp },
+            flagEmoji = effectiveFlag,
+            countryNameRu = effectiveCountry,
+            cityNameRu = effectiveCity,
             iataCode = normalizedCode.ifBlank { "WG" },
             region = ServerRegion.CUSTOM,
             endpointIp = endpointIp,
@@ -159,9 +239,16 @@ object WireGuardConfigBuilder {
             customAddressV4 = addressV4.ifBlank { null },
             customAddressV6 = addressV6.ifBlank { null },
             customDns = dns.ifBlank { null },
+            customPresharedKey = presharedKey.ifBlank { null },
+            sourceTag = effectiveSource,
+            expiresAtMillis = effectiveExpiry,
             loadPercent = 15
         )
     }
+
+    const val SOURCE_VPNBOOK = "VPNBook"
+    private const val MAX_CONF_BYTES = 32_768
+    private const val VPNBOOK_DEFAULT_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 
     private fun ensureCidr(ip: String, defaultSuffix: String): String {
         val clean = ip.trim()

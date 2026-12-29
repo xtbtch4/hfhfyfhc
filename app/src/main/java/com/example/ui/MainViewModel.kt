@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.WarpApplication
+import com.example.data.vpnbook.VpnBookServerInfo
+import com.example.data.vpnbook.VpnBookUiState
 import com.example.data.warp.WireGuardConfigBuilder
 import com.example.model.CloudflareTraceResult
 import com.example.model.CountryServer
@@ -14,6 +16,8 @@ import com.example.model.WarpDnsMode
 import com.example.model.WarpSettings
 import com.example.model.WarpTunnelMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -68,9 +72,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsStore = app.preferencesStore
     private val repository = app.warpRepository
     private val tunnelManager = app.tunnelManager
+    private val vpnBookService = app.vpnBookService
 
     private val searchQuery = MutableStateFlow("")
     private val selectedRegion = MutableStateFlow(ServerRegion.ALL)
+
+    private val _vpnBookState = MutableStateFlow(VpnBookUiState())
+    val vpnBookState: StateFlow<VpnBookUiState> = _vpnBookState
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
@@ -143,6 +151,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             repository.refreshCloudflareTrace()
+        }
+        viewModelScope.launch {
+            val shouldAutoRefresh = runCatching {
+                prefsStore.settingsFlow.first().autoRefreshVpnBook
+            }.getOrDefault(true)
+            if (shouldAutoRefresh) {
+                refreshVpnBookCatalogInternal(silent = true)
+            }
         }
         viewModelScope.launch {
             var wasConnected = false
@@ -388,27 +404,129 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleAutoRefreshVpnBook(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsStore.setAutoRefreshVpnBook(enabled)
+            if (enabled && _vpnBookState.value.catalog == null) {
+                refreshVpnBookCatalogInternal(silent = true)
+            }
+        }
+    }
+
+    fun selectVpnBookPort(port: Int) {
+        _vpnBookState.update { it.copy(selectedPort = port) }
+    }
+
+    fun refreshVpnBookCatalog() {
+        viewModelScope.launch {
+            refreshVpnBookCatalogInternal(silent = false)
+        }
+    }
+
+    private suspend fun refreshVpnBookCatalogInternal(silent: Boolean) {
+        if (_vpnBookState.value.isLoading) return
+        _vpnBookState.update { it.copy(isLoading = true, errorMessage = null) }
+        val result = vpnBookService.fetchCatalog()
+        result.fold(
+            onSuccess = { catalog ->
+                _vpnBookState.update {
+                    it.copy(
+                        catalog = catalog,
+                        isLoading = false,
+                        errorMessage = null
+                    )
+                }
+                if (!silent) {
+                    _snackbarEvents.tryEmit("Загружено серверов VPNBook: ${catalog.servers.size}")
+                }
+            },
+            onFailure = { err ->
+                val message = err.message ?: "Не удалось загрузить список VPNBook"
+                _vpnBookState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = message
+                    )
+                }
+                if (!silent) {
+                    _snackbarEvents.tryEmit(message)
+                }
+            }
+        )
+    }
+
+    fun importVpnBookConf(confText: String, target: VpnBookServerInfo? = null): Boolean {
+        val parsed = WireGuardConfigBuilder.parseCustomConfToServer(
+            confText = confText,
+            sourceTag = WireGuardConfigBuilder.SOURCE_VPNBOOK
+        )
+        return parsed.fold(
+            onSuccess = { server ->
+                val finalServer = if (server.countryCode == "WG" && target != null) {
+                    server.copy(
+                        countryCode = target.countryCode,
+                        countryNameRu = target.countryNameRu,
+                        flagEmoji = target.flagEmoji,
+                        iataCode = target.countryCode
+                    )
+                } else {
+                    server
+                }
+                viewModelScope.launch {
+                    val existing = uiState.value.settings.customServers
+                    val deduplicated = existing.filterNot {
+                        it.sourceTag == WireGuardConfigBuilder.SOURCE_VPNBOOK &&
+                            it.endpointIp.equals(finalServer.endpointIp, ignoreCase = true) &&
+                            it.defaultPort == finalServer.defaultPort
+                    }
+                    prefsStore.saveCustomServers(deduplicated + finalServer)
+                    prefsStore.setSelectedServer(finalServer.id)
+                    _snackbarEvents.tryEmit("Конфиг импортирован: ${finalServer.countryNameRu} (VPNBook)")
+                    repository.scanSingleServer(finalServer)
+                }
+                true
+            },
+            onFailure = { err ->
+                _snackbarEvents.tryEmit(err.message ?: "Ошибка разбора .conf VPNBook")
+                false
+            }
+        )
+    }
+
     fun importCustomServerFromConf(
         confText: String,
-        countryNameRu: String,
-        cityNameRu: String,
-        flagEmoji: String,
-        countryCode: String
+        countryNameRu: String = "",
+        cityNameRu: String = "",
+        flagEmoji: String = "",
+        countryCode: String = "",
+        sourceTag: String? = null
     ): Boolean {
         val result = WireGuardConfigBuilder.parseCustomConfToServer(
             confText = confText,
             countryNameRu = countryNameRu,
             cityNameRu = cityNameRu,
             flagEmoji = flagEmoji,
-            countryCode = countryCode
+            countryCode = countryCode,
+            sourceTag = sourceTag
         )
         return result.fold(
             onSuccess = { server ->
                 viewModelScope.launch {
-                    val updated = uiState.value.settings.customServers + server
+                    val existing = uiState.value.settings.customServers
+                    val deduplicated = if (server.sourceTag == WireGuardConfigBuilder.SOURCE_VPNBOOK) {
+                        existing.filterNot {
+                            it.sourceTag == WireGuardConfigBuilder.SOURCE_VPNBOOK &&
+                                it.endpointIp.equals(server.endpointIp, ignoreCase = true) &&
+                                it.defaultPort == server.defaultPort
+                        }
+                    } else {
+                        existing
+                    }
+                    val updated = deduplicated + server
                     prefsStore.saveCustomServers(updated)
                     prefsStore.setSelectedServer(server.id)
-                    _snackbarEvents.tryEmit("Конфиг импортирован: ${server.countryNameRu}")
+                    val tagSuffix = if (server.sourceTag != null) " (${server.sourceTag})" else ""
+                    _snackbarEvents.tryEmit("Конфиг импортирован: ${server.countryNameRu}$tagSuffix")
                     repository.scanSingleServer(server)
                 }
                 true

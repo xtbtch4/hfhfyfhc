@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -28,8 +33,12 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
@@ -62,15 +71,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.vpnbook.VpnBookServerInfo
+import com.example.data.vpnbook.VpnBookUiState
+import com.example.data.warp.WireGuardConfigBuilder
 import com.example.model.CountryServer
 import com.example.model.ServerRegion
 import com.example.ui.WarpUiState
+import com.example.ui.components.VpnBookBrowserImportDialog
+import com.example.ui.components.VpnBookCatalogDialog
 import com.example.ui.theme.AlertCoral
 import com.example.ui.theme.AlertCoralContainer
 import com.example.ui.theme.ObsidianBg
@@ -88,18 +103,48 @@ import com.example.ui.theme.WarpGold
 @Composable
 fun ServersScreen(
     uiState: WarpUiState,
+    vpnBookState: VpnBookUiState,
     onSelectServer: (String) -> Unit,
     onSelectAuto: () -> Unit,
     onToggleFavorite: (String) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onRegionFilterChange: (ServerRegion) -> Unit,
     onScanAll: () -> Unit,
+    onRefreshVpnBook: () -> Unit,
+    onSelectVpnBookPort: (Int) -> Unit,
+    onToggleAutoRefreshVpnBook: (Boolean) -> Unit,
+    onImportVpnBookConf: (confText: String, target: VpnBookServerInfo?) -> Boolean,
     onAddCustomManual: (country: String, city: String, flag: String, code: String, ip: String, port: Int, pubKey: String?) -> Unit,
     onImportCustomConf: (confText: String, country: String, city: String, flag: String, code: String) -> Boolean,
     onDeleteCustomServer: (String) -> Unit,
+    onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var showAddDialog by remember { mutableStateOf(false) }
+    var showVpnBookCatalog by remember { mutableStateOf(false) }
+    var activeVpnBookTarget by remember { mutableStateOf<VpnBookServerInfo?>(null) }
+    var pickForVpnBook by remember { mutableStateOf(false) }
+
+    val confFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val confText = readBoundedConfFromUri(context, uri)
+        if (confText == null) {
+            onShowMessage("Не удалось прочитать файл .conf (слишком большой или недоступен)")
+            return@rememberLauncherForActivityResult
+        }
+        val ok = if (pickForVpnBook) {
+            onImportVpnBookConf(confText, null)
+        } else {
+            onImportCustomConf(confText, "", "", "", "")
+        }
+        if (ok) {
+            showVpnBookCatalog = false
+            showAddDialog = false
+        }
+    }
 
     Box(
         modifier = modifier
@@ -317,12 +362,31 @@ fun ServersScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Cloudflare WARP использует Anycast: все встроенные узлы всегда выходят через ближайший к вам дата-центр Cloudflare (сам WARP не меняет страну). Для выхода через нужную страну добавьте её WireGuard .conf кнопкой «+».",
+                                    text = "Cloudflare WARP использует Anycast: все встроенные узлы всегда выходят через ближайший к вам дата-центр Cloudflare (сам WARP не меняет страну). Для выхода через нужную страну возьмите бесплатный .conf из VPNBook или добавьте свой кнопкой «+».",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
+                    }
+                }
+
+                // VPNBook free WireGuard configs card (shown on ALL and CUSTOM tabs)
+                if (
+                    uiState.searchQuery.isBlank() &&
+                    (uiState.selectedRegion == ServerRegion.ALL || uiState.selectedRegion == ServerRegion.CUSTOM)
+                ) {
+                    item(key = "vpnbook_card") {
+                        VpnBookEntryCard(
+                            vpnBookState = vpnBookState,
+                            onOpenCatalog = {
+                                showVpnBookCatalog = true
+                                if (vpnBookState.catalog == null && !vpnBookState.isLoading) {
+                                    onRefreshVpnBook()
+                                }
+                            },
+                            onRefresh = onRefreshVpnBook
+                        )
                     }
                 }
 
@@ -399,8 +463,156 @@ fun ServersScreen(
             onImportConf = { conf, country, city, flag, code ->
                 val ok = onImportCustomConf(conf, country, city, flag, code)
                 if (ok) showAddDialog = false
-            }
+            },
+            onPickConfFile = {
+                pickForVpnBook = false
+                confFileLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+            },
+            onShowMessage = onShowMessage
         )
+    }
+
+    if (showVpnBookCatalog) {
+        VpnBookCatalogDialog(
+            state = vpnBookState,
+            autoRefreshEnabled = uiState.settings.autoRefreshVpnBook,
+            onToggleAutoRefresh = onToggleAutoRefreshVpnBook,
+            onRefresh = onRefreshVpnBook,
+            onSelectPort = onSelectVpnBookPort,
+            onOpenServerInWebView = { srv ->
+                showVpnBookCatalog = false
+                activeVpnBookTarget = srv
+            },
+            onImportFromClipboard = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)?.text?.toString()?.trim()
+                if (text.isNullOrBlank() || !WireGuardConfigBuilder.looksLikeWireGuardConf(text)) {
+                    onShowMessage("В буфере обмена нет корректного WireGuard .conf")
+                } else if (onImportVpnBookConf(text, null)) {
+                    showVpnBookCatalog = false
+                }
+            },
+            onPickConfFile = {
+                pickForVpnBook = true
+                confFileLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+            },
+            onDismiss = { showVpnBookCatalog = false }
+        )
+    }
+
+    activeVpnBookTarget?.let { target ->
+        VpnBookBrowserImportDialog(
+            targetServer = target,
+            targetPort = vpnBookState.selectedPort,
+            onConfigCaptured = { confText, serverInfo ->
+                val ok = onImportVpnBookConf(confText, serverInfo)
+                if (ok) {
+                    activeVpnBookTarget = null
+                }
+                ok
+            },
+            onDismiss = { activeVpnBookTarget = null }
+        )
+    }
+}
+
+@Composable
+private fun VpnBookEntryCard(
+    vpnBookState: VpnBookUiState,
+    onOpenCatalog: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    Surface(
+        onClick = onOpenCatalog,
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurface,
+        border = BorderStroke(1.dp, TelemetryCyan.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vpnbook_entry_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianSurfaceElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudDownload,
+                    contentDescription = null,
+                    tint = TelemetryCyan,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "VPNBook WireGuard",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        color = ObsidianSurfaceVariant,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "7 дн.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TelemetryCyan,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                val subtitle = when {
+                    vpnBookState.isLoading && vpnBookState.catalog == null -> "Загрузка списка серверов..."
+                    vpnBookState.catalog != null -> {
+                        val countries = vpnBookState.catalog.servers.map { it.flagEmoji }.distinct().joinToString(" ")
+                        "${vpnBookState.catalog.servers.size} серверов · $countries"
+                    }
+                    !vpnBookState.errorMessage.isNullOrBlank() -> "Нажмите, чтобы повторить загрузку с vpnbook.com"
+                    else -> "Бесплатные конфиги США, Канады, ЕС и UK"
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onRefresh,
+                enabled = !vpnBookState.isLoading,
+                modifier = Modifier.testTag("vpnbook_card_refresh")
+            ) {
+                if (vpnBookState.isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = TelemetryCyan
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Обновить список VPNBook",
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -458,11 +670,32 @@ private fun ServerRowCard(
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Text(
-                            text = if (server.isCustom) "WG" else server.iataCode,
+                            text = when {
+                                server.sourceTag == WireGuardConfigBuilder.SOURCE_VPNBOOK -> "VPNBook"
+                                server.isCustom -> "WG"
+                                else -> server.iataCode
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (server.isCustom) WarpGold else TelemetryCyan,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
+                    }
+                    server.expiresAtMillis?.let { expiresAt ->
+                        val remainingMs = expiresAt - System.currentTimeMillis()
+                        val expired = remainingMs <= 0L
+                        val daysLeft = ((remainingMs + 86_400_000L - 1L) / 86_400_000L).coerceAtLeast(1L)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Surface(
+                            color = if (expired) AlertCoralContainer else ObsidianSurfaceVariant,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (expired) "Истёк" else "${daysLeft} дн.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (expired) AlertCoral else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
@@ -540,13 +773,16 @@ private fun ServerRowCard(
 private fun AddCustomServerDialog(
     onDismiss: () -> Unit,
     onAddManual: (country: String, city: String, flag: String, code: String, ip: String, port: Int, pubKey: String?) -> Unit,
-    onImportConf: (confText: String, country: String, city: String, flag: String, code: String) -> Unit
+    onImportConf: (confText: String, country: String, city: String, flag: String, code: String) -> Unit,
+    onPickConfFile: () -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
+    val context = LocalContext.current
     var tabIndex by remember { mutableIntStateOf(0) }
     var countryName by remember { mutableStateOf("") }
     var cityName by remember { mutableStateOf("") }
-    var flagEmoji by remember { mutableStateOf("🇳🇱") }
-    var countryCode by remember { mutableStateOf("NL") }
+    var flagEmoji by remember { mutableStateOf("") }
+    var countryCode by remember { mutableStateOf("") }
 
     // Manual fields
     var endpointIp by remember { mutableStateOf("") }
@@ -593,30 +829,30 @@ private fun AddCustomServerDialog(
                     OutlinedTextField(
                         value = flagEmoji,
                         onValueChange = { flagEmoji = it },
-                        label = { Text("Флаг") },
+                        label = { Text("Флаг (авто)") },
                         singleLine = true,
-                        modifier = Modifier.weight(0.35f)
+                        modifier = Modifier.weight(0.5f)
                     )
                     OutlinedTextField(
                         value = countryCode,
                         onValueChange = { countryCode = it.take(2).uppercase() },
-                        label = { Text("Код") },
+                        label = { Text("Код (авто)") },
                         singleLine = true,
-                        modifier = Modifier.weight(0.35f)
+                        modifier = Modifier.weight(0.5f)
                     )
                 }
 
                 OutlinedTextField(
                     value = countryName,
                     onValueChange = { countryName = it },
-                    label = { Text("Страна (например, Нидерланды)") },
+                    label = { Text("Страна (авто для VPNBook)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = cityName,
                     onValueChange = { cityName = it },
-                    label = { Text("Город (например, Амстердам)") },
+                    label = { Text("Город / метка (необязательно)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -647,6 +883,50 @@ private fun AddCustomServerDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickConfFile,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ObsidianOutline),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileOpen,
+                                contentDescription = null,
+                                tint = TelemetryCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Файл", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                                    ?.getItemAt(0)?.text?.toString()?.trim()
+                                if (!text.isNullOrBlank()) {
+                                    confText = text
+                                } else {
+                                    onShowMessage("Буфер обмена пуст")
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ObsidianOutline),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPasteGo,
+                                contentDescription = null,
+                                tint = WarpAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Буфер", maxLines = 1)
+                        }
+                    }
                     OutlinedTextField(
                         value = confText,
                         onValueChange = { confText = it },
@@ -686,4 +966,22 @@ private fun AddCustomServerDialog(
             }
         }
     )
+}
+
+private fun readBoundedConfFromUri(context: Context, uri: Uri, maxBytes: Int = 32_768): String? {
+    return runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val read = stream.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) return null
+                out.write(buf, 0, read)
+            }
+            out.toString(Charsets.UTF_8.name()).trim().takeIf { it.isNotEmpty() }
+        }
+    }.getOrNull()
 }
