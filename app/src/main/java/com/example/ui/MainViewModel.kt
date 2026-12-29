@@ -175,11 +175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onToggleConnection(requestVpnConsent: () -> Unit) {
         val current = uiState.value.connectionState
         if (current is TunnelConnectionState.Connected || current is TunnelConnectionState.Connecting) {
-            viewModelScope.launch {
-                tunnelManager.disconnect()
-                delay(400)
-                repository.refreshCloudflareTrace()
-            }
+            tunnelManager.disconnect()
             return
         }
 

@@ -24,6 +24,9 @@ import com.example.model.WarpDnsMode
 import com.example.model.WarpSettings
 import com.example.model.WarpTunnelMode
 import com.wireguard.crypto.Key
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,8 +35,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -41,17 +46,107 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class WarpVpnService : VpnService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private class TunnelResources {
+        val isStopping = AtomicBoolean(false)
+        private val closed = AtomicBoolean(false)
+        private val udpRef = AtomicReference<DatagramChannel?>(null)
+        private val tunRef = AtomicReference<ParcelFileDescriptor?>(null)
+        private val selectorRef = AtomicReference<Selector?>(null)
+        private val writeLock = Any()
+
+        fun setUdp(channel: DatagramChannel?) {
+            val prev = udpRef.getAndSet(channel)
+            if (prev != null && prev !== channel) {
+                runCatching { prev.close() }
+            }
+            if (isStopping.get() && channel != null) {
+                runCatching { channel.close() }
+                udpRef.compareAndSet(channel, null)
+            }
+        }
+
+        fun setSelector(selector: Selector?) {
+            val prev = selectorRef.getAndSet(selector)
+            if (prev != null && prev !== selector) {
+                runCatching {
+                    prev.wakeup()
+                    prev.close()
+                }
+            }
+            if (isStopping.get() && selector != null) {
+                runCatching {
+                    selector.wakeup()
+                    selector.close()
+                }
+                selectorRef.compareAndSet(selector, null)
+            }
+        }
+
+        fun setTun(tun: ParcelFileDescriptor?) {
+            val prev = tunRef.getAndSet(tun)
+            if (prev != null && prev !== tun) {
+                runCatching { prev.close() }
+            }
+            if (isStopping.get() && tun != null) {
+                runCatching { tun.close() }
+                tunRef.compareAndSet(tun, null)
+            }
+        }
+
+        fun writeUdp(channel: DatagramChannel, data: ByteArray): Int {
+            if (isStopping.get() || !channel.isOpen) return 0
+            return synchronized(writeLock) {
+                if (isStopping.get() || !channel.isOpen) {
+                    0
+                } else {
+                    channel.write(ByteBuffer.wrap(data))
+                }
+            }
+        }
+
+        fun markStoppingAndWake() {
+            isStopping.set(true)
+            runCatching { selectorRef.get()?.wakeup() }
+        }
+
+        fun closeSafely() {
+            isStopping.set(true)
+            if (!closed.compareAndSet(false, true)) return
+            val sel = selectorRef.getAndSet(null)
+            val ch = udpRef.getAndSet(null)
+            val tun = tunRef.getAndSet(null)
+            runCatching { sel?.wakeup() }
+            runCatching { sel?.close() }
+            runCatching { ch?.close() }
+            runCatching { tun?.close() }
+        }
+    }
+
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            Log.w(TAG, "Suppressed background tunnel exception", throwable)
+            if (activeResourcesRef.get()?.isStopping?.get() != true) {
+                (application as? WarpApplication)?.tunnelManager?.publishState(
+                    TunnelConnectionState.Error(
+                        "Ошибка туннеля: ${throwable.localizedMessage ?: throwable.javaClass.simpleName}"
+                    )
+                )
+            }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val rng = SecureRandom()
 
-    private var tunnelJob: Job? = null
-    private var tunInterface: ParcelFileDescriptor? = null
-    private var udpChannel: DatagramChannel? = null
+    private val activeJobRef = AtomicReference<Job?>(null)
+    private val activeResourcesRef = AtomicReference<TunnelResources?>(null)
 
     private val rxBytes = AtomicLong(0L)
     private val txBytes = AtomicLong(0L)
@@ -81,7 +176,7 @@ class WarpVpnService : VpnService() {
                 return START_STICKY
             }
             else -> {
-                stopSelf()
+                stopTunnelAndService()
                 return START_NOT_STICKY
             }
         }
@@ -93,7 +188,7 @@ class WarpVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        stopResources()
+        releaseActiveResourcesAsync()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -107,17 +202,21 @@ class WarpVpnService : VpnService() {
         val initialPort = if (server.isCustom) server.defaultPort else settings.selectedPort
         val serverTitle = "${server.flagEmoji} ${server.countryNameRu} (${server.cityNameRu})"
 
-        promoteToForeground(
-            buildNotification(
-                title = "WarpGate: $serverTitle",
-                text = "Подключение к ${server.endpointIp}:$initialPort..."
+        runCatching {
+            promoteToForeground(
+                buildNotification(
+                    title = "WarpGate: $serverTitle",
+                    text = "Подключение к ${server.endpointIp}:$initialPort..."
+                )
             )
-        )
+        }
 
-        tunnelJob?.cancel()
-        stopResources()
+        releaseActiveResourcesAsync()
+        val resources = TunnelResources()
+        activeResourcesRef.set(resources)
 
-        tunnelJob = serviceScope.launch {
+        val job = serviceScope.launch {
+            var hasPublishedTerminalError = false
             try {
                 val privKeyB64 = server.customPrivateKey?.takeIf { it.isNotBlank() }
                     ?: credentials.privateKey
@@ -157,7 +256,7 @@ class WarpVpnService : VpnService() {
                 var connectedChannel: DatagramChannel? = null
                 var effectivePort = initialPort
                 var effectiveIp = server.endpointIp
-                var lastSentMac1 = ByteArray(16)
+                val lastSentMac1Ref = AtomicReference(ByteArray(16))
 
                 val passes = if (settings.dpiBypass && !server.isCustom) {
                     listOf(false, true)
@@ -168,7 +267,7 @@ class WarpVpnService : VpnService() {
                 // Phase 1: Complete WireGuard Noise_IKpsk2 handshake BEFORE creating TUN
                 outer@ for (useDpiPadding in passes) {
                     for ((ipIdx, ipHost) in candidateIps.withIndex()) {
-                        if (!isActive) break@outer
+                        if (!isActive || resources.isStopping.get()) break@outer
                         if (useDpiPadding && ipIdx > 1) break
                         val resolvedAddr = runCatching { InetAddress.getByName(ipHost) }.getOrNull() ?: continue
                         val portsForIp = if (ipIdx == 0) primaryPorts else alternatePorts
@@ -179,11 +278,12 @@ class WarpVpnService : VpnService() {
                         }
 
                         for (port in portsForIp) {
-                            if (!isActive) break@outer
+                            if (!isActive || resources.isStopping.get()) break@outer
                             val ch = DatagramChannel.open()
                             ch.configureBlocking(false)
                             protect(ch.socket())
                             ch.connect(InetSocketAddress(resolvedAddr, port))
+                            resources.setUdp(ch)
 
                             if (useDpiPadding) {
                                 sendDpiPaddingPackets(ch)
@@ -193,40 +293,54 @@ class WarpVpnService : VpnService() {
                                 channel = ch,
                                 session = initialSession,
                                 timeoutMs = perPortTimeout,
-                                onMac1 = { mac1 -> lastSentMac1 = mac1 }
+                                resources = resources,
+                                onMac1 = { mac1 -> lastSentMac1Ref.set(mac1) }
                             )
 
-                            if (handshakeOk) {
+                            if (handshakeOk && !resources.isStopping.get()) {
                                 connectedChannel = ch
                                 effectivePort = port
                                 effectiveIp = ipHost
                                 break@outer
                             } else {
-                                runCatching { ch.close() }
+                                resources.setUdp(null)
                             }
                         }
                     }
                 }
 
-                if (connectedChannel == null || !initialSession.isEstablished) {
-                    tunnelManager.publishState(
-                        TunnelConnectionState.Error(
-                            "Сервер ${server.endpointIp} не ответил на рукопожатие WireGuard. Проверьте сеть, смените порт или добавьте свой WG-конфиг."
-                        )
-                    )
-                    ServiceCompat.stopForeground(this@WarpVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                if (!isActive || resources.isStopping.get()) {
                     return@launch
                 }
 
-                connectedChannel.configureBlocking(true)
+                if (connectedChannel == null || !initialSession.isEstablished) {
+                    if (activeResourcesRef.get() === resources && !resources.isStopping.get()) {
+                        hasPublishedTerminalError = true
+                        tunnelManager.publishState(
+                            TunnelConnectionState.Error(
+                                "Сервер ${server.endpointIp} не ответил на рукопожатие WireGuard. Проверьте сеть, смените порт или добавьте свой WG-конфиг."
+                            )
+                        )
+                        stopForegroundAndSelfIfActive(resources)
+                    }
+                    return@launch
+                }
+
+                // Keep UDP channel non-blocking and driven by Selector so disconnect always wakes cleanly
+                connectedChannel.configureBlocking(false)
                 protect(connectedChannel.socket())
-                udpChannel = connectedChannel
+                val readSelector = Selector.open()
+                connectedChannel.register(readSelector, SelectionKey.OP_READ)
+                resources.setSelector(readSelector)
 
                 // Phase 2: Establish TUN interface ONLY after handshake succeeded
                 val tun = buildVpnInterface(server, credentials, settings)
                     ?: throw IllegalStateException("Система Android отклонила создание TUN-интерфейса")
-                tunInterface = tun
+                if (!isActive || resources.isStopping.get()) {
+                    runCatching { tun.close() }
+                    return@launch
+                }
+                resources.setTun(tun)
                 protect(connectedChannel.socket())
 
                 rxBytes.set(0L)
@@ -238,12 +352,14 @@ class WarpVpnService : VpnService() {
                 val previousSessionRef = AtomicReference<WireGuardSession?>(null)
                 val pendingRekeyRef = AtomicReference<WireGuardSession?>(null)
 
-                promoteToForeground(
-                    buildNotification(
-                        title = "WarpGate: $serverTitle",
-                        text = "WireGuard WARP · $effectiveIp:$effectivePort"
+                runCatching {
+                    promoteToForeground(
+                        buildNotification(
+                            title = "WarpGate: $serverTitle",
+                            text = "WireGuard WARP · $effectiveIp:$effectivePort"
+                        )
                     )
-                )
+                }
 
                 tunnelManager.publishState(
                     TunnelConnectionState.Connected(
@@ -254,144 +370,213 @@ class WarpVpnService : VpnService() {
                     )
                 )
 
-                // Keepalive (25s) + Rekey (120s) loop
-                val keepaliveJob = launch {
-                    while (isActive) {
-                        delay(25_000L)
-                        val cur = activeSessionRef.get()
-                        if (cur.isEstablished) {
-                            val keepalive = cur.encryptDataPacket(ByteArray(0))
-                            if (keepalive != null) {
-                                runCatching {
-                                    connectedChannel.write(ByteBuffer.wrap(keepalive))
-                                    txBytes.addAndGet(keepalive.size.toLong())
-                                }
-                            }
-                        }
-                        if (System.currentTimeMillis() - latestHandshakeMillis >= 120_000L && pendingRekeyRef.get() == null) {
-                            val rekey = WireGuardSession(
-                                localPrivateKey = localPrivKey.bytes,
-                                localPublicKey = localPubKey.bytes,
-                                peerPublicKey = peerPubKey.bytes,
-                                reservedBytes = ByteArray(3)
-                            )
-                            if (pendingRekeyRef.compareAndSet(null, rekey)) {
-                                val initPacket = rekey.createInitiationPacket()
-                                lastSentMac1 = initPacket.copyOfRange(116, 132)
-                                runCatching {
-                                    connectedChannel.write(ByteBuffer.wrap(initPacket))
-                                    txBytes.addAndGet(initPacket.size.toLong())
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // UDP receive -> decrypt -> write to TUN
                 val tunOut = FileOutputStream(tun.fileDescriptor)
-                val udpReadJob = launch {
-                    val recvBuf = ByteBuffer.allocate(65536)
-                    while (isActive) {
-                        recvBuf.clear()
-                        val read = connectedChannel.read(recvBuf)
-                        if (read <= 0) continue
-                        rxBytes.addAndGet(read.toLong())
-                        val packet = ByteArray(read)
-                        recvBuf.flip()
-                        recvBuf.get(packet)
+                val tunIn = FileInputStream(tun.fileDescriptor)
 
-                        when (packet[0].toInt() and 0xFF) {
-                            WireGuardSession.TYPE_RESPONSE -> {
-                                val rekey = pendingRekeyRef.get()
-                                val current = activeSessionRef.get()
-                                if (rekey != null && rekey.consumeHandshakeResponse(packet)) {
-                                    previousSessionRef.set(current)
-                                    activeSessionRef.set(rekey)
-                                    pendingRekeyRef.set(null)
-                                    latestHandshakeMillis = System.currentTimeMillis()
-                                } else if (current.consumeHandshakeResponse(packet)) {
-                                    latestHandshakeMillis = System.currentTimeMillis()
+                supervisorScope {
+                    // Keepalive (25s) + Rekey (120s) loop
+                    val keepaliveJob = launch {
+                        try {
+                            while (isActive && !resources.isStopping.get()) {
+                                delay(25_000L)
+                                if (!isActive || resources.isStopping.get()) break
+                                val cur = activeSessionRef.get()
+                                if (cur.isEstablished) {
+                                    val keepalive = cur.encryptDataPacket(ByteArray(0))
+                                    if (keepalive != null) {
+                                        runCatching {
+                                            val written = resources.writeUdp(connectedChannel, keepalive)
+                                            if (written > 0) txBytes.addAndGet(written.toLong())
+                                        }
+                                    }
+                                }
+                                if (System.currentTimeMillis() - latestHandshakeMillis >= 120_000L && pendingRekeyRef.get() == null) {
+                                    val rekey = WireGuardSession(
+                                        localPrivateKey = localPrivKey.bytes,
+                                        localPublicKey = localPubKey.bytes,
+                                        peerPublicKey = peerPubKey.bytes,
+                                        reservedBytes = ByteArray(3)
+                                    )
+                                    if (pendingRekeyRef.compareAndSet(null, rekey)) {
+                                        val initPacket = rekey.createInitiationPacket()
+                                        lastSentMac1Ref.set(initPacket.copyOfRange(116, 132))
+                                        runCatching {
+                                            val written = resources.writeUdp(connectedChannel, initPacket)
+                                            if (written > 0) txBytes.addAndGet(written.toLong())
+                                        }
+                                    }
                                 }
                             }
-                            WireGuardSession.TYPE_COOKIE_REPLY -> {
-                                val target = pendingRekeyRef.get() ?: activeSessionRef.get()
-                                if (target.consumeCookieReply(packet, lastSentMac1)) {
-                                    val initPacket = target.createInitiationPacket()
-                                    lastSentMac1 = initPacket.copyOfRange(116, 132)
-                                    connectedChannel.write(ByteBuffer.wrap(initPacket))
-                                    txBytes.addAndGet(initPacket.size.toLong())
-                                }
-                            }
-                            WireGuardSession.TYPE_DATA -> {
-                                val ipPacket = activeSessionRef.get().decryptDataPacket(packet)
-                                    ?: previousSessionRef.get()?.decryptDataPacket(packet)
-                                if (ipPacket != null && ipPacket.isNotEmpty()) {
-                                    tunOut.write(ipPacket)
-                                }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!resources.isStopping.get()) {
+                                Log.w(TAG, "Keepalive loop error", e)
                             }
                         }
                     }
-                }
 
-                // TUN read -> encrypt -> send over UDP
-                val tunIn = FileInputStream(tun.fileDescriptor)
-                val tunReadJob = launch {
-                    val buf = ByteArray(settings.mtu.coerceIn(1280, 1420) + 128)
-                    while (isActive) {
-                        val len = tunIn.read(buf)
-                        if (len <= 0) continue
-                        val rawIp = buf.copyOfRange(0, len)
-                        val wgPacket = activeSessionRef.get().encryptDataPacket(rawIp) ?: continue
-                        connectedChannel.write(ByteBuffer.wrap(wgPacket))
-                        txBytes.addAndGet(wgPacket.size.toLong())
+                    // TUN read -> encrypt -> send over UDP
+                    val tunReadJob = launch {
+                        val buf = ByteArray(settings.mtu.coerceIn(1280, 1420) + 128)
+                        try {
+                            while (isActive && !resources.isStopping.get()) {
+                                val len = tunIn.read(buf)
+                                if (len <= 0) {
+                                    if (resources.isStopping.get() || !isActive) break
+                                    continue
+                                }
+                                val rawIp = buf.copyOfRange(0, len)
+                                val wgPacket = activeSessionRef.get().encryptDataPacket(rawIp) ?: continue
+                                val written = resources.writeUdp(connectedChannel, wgPacket)
+                                if (written > 0) {
+                                    txBytes.addAndGet(written.toLong())
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: IOException) {
+                            if (!resources.isStopping.get() && isActive) {
+                                Log.w(TAG, "TUN read loop stopped on IO error", e)
+                            }
+                        } catch (e: Exception) {
+                            if (!resources.isStopping.get() && isActive) {
+                                Log.w(TAG, "TUN read loop stopped", e)
+                            }
+                        }
+                    }
+
+                    // Telemetry stats loop
+                    val statsJob = launch {
+                        var prevRx = 0L
+                        var prevTx = 0L
+                        try {
+                            while (isActive && !resources.isStopping.get()) {
+                                delay(1000L)
+                                if (!isActive || resources.isStopping.get()) break
+                                val curRx = rxBytes.get()
+                                val curTx = txBytes.get()
+                                val rxSpeed = (curRx - prevRx).coerceAtLeast(0L)
+                                val txSpeed = (curTx - prevTx).coerceAtLeast(0L)
+                                prevRx = curRx
+                                prevTx = curTx
+
+                                tunnelManager.publishState(
+                                    TunnelConnectionState.Connected(
+                                        server = server,
+                                        connectedAtMillis = connectedAtMillis,
+                                        effectivePort = effectivePort,
+                                        rxBytes = curRx,
+                                        txBytes = curTx,
+                                        rxSpeedBps = rxSpeed,
+                                        txSpeedBps = txSpeed,
+                                        handshakeEpochMillis = latestHandshakeMillis
+                                    )
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!resources.isStopping.get()) {
+                                Log.w(TAG, "Stats loop error", e)
+                            }
+                        }
+                    }
+
+                    // UDP receive (non-blocking Selector) -> decrypt -> write to TUN
+                    val recvBuf = ByteBuffer.allocate(65536)
+                    try {
+                        while (isActive && !resources.isStopping.get() && readSelector.isOpen && connectedChannel.isOpen) {
+                            val ready = readSelector.select(500L)
+                            if (!isActive || resources.isStopping.get()) break
+                            if (ready <= 0) continue
+                            readSelector.selectedKeys().clear()
+
+                            while (isActive && !resources.isStopping.get() && connectedChannel.isOpen) {
+                                recvBuf.clear()
+                                val read = connectedChannel.read(recvBuf)
+                                if (read <= 0) break
+                                rxBytes.addAndGet(read.toLong())
+                                val packet = ByteArray(read)
+                                recvBuf.flip()
+                                recvBuf.get(packet)
+
+                                when (packet[0].toInt() and 0xFF) {
+                                    WireGuardSession.TYPE_RESPONSE -> {
+                                        val rekey = pendingRekeyRef.get()
+                                        val current = activeSessionRef.get()
+                                        if (rekey != null && rekey.consumeHandshakeResponse(packet)) {
+                                            previousSessionRef.set(current)
+                                            activeSessionRef.set(rekey)
+                                            pendingRekeyRef.set(null)
+                                            latestHandshakeMillis = System.currentTimeMillis()
+                                        } else if (current.consumeHandshakeResponse(packet)) {
+                                            latestHandshakeMillis = System.currentTimeMillis()
+                                        }
+                                    }
+                                    WireGuardSession.TYPE_COOKIE_REPLY -> {
+                                        val target = pendingRekeyRef.get() ?: activeSessionRef.get()
+                                        if (target.consumeCookieReply(packet, lastSentMac1Ref.get())) {
+                                            val initPacket = target.createInitiationPacket()
+                                            lastSentMac1Ref.set(initPacket.copyOfRange(116, 132))
+                                            val written = resources.writeUdp(connectedChannel, initPacket)
+                                            if (written > 0) txBytes.addAndGet(written.toLong())
+                                        }
+                                    }
+                                    WireGuardSession.TYPE_DATA -> {
+                                        val ipPacket = activeSessionRef.get().decryptDataPacket(packet)
+                                            ?: previousSessionRef.get()?.decryptDataPacket(packet)
+                                        if (ipPacket != null && ipPacket.isNotEmpty() && !resources.isStopping.get()) {
+                                            tunOut.write(ipPacket)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        if (!resources.isStopping.get() && isActive) {
+                            Log.w(TAG, "UDP receive loop stopped on IO error", e)
+                        }
+                    } catch (e: Exception) {
+                        if (!resources.isStopping.get() && isActive) {
+                            Log.w(TAG, "UDP receive loop stopped", e)
+                        }
+                    } finally {
+                        resources.closeSafely()
+                        keepaliveJob.cancel()
+                        tunReadJob.cancel()
+                        statsJob.cancel()
                     }
                 }
-
-                // Telemetry stats loop
-                val statsJob = launch {
-                    var prevRx = 0L
-                    var prevTx = 0L
-                    while (isActive) {
-                        delay(1000L)
-                        val curRx = rxBytes.get()
-                        val curTx = txBytes.get()
-                        val rxSpeed = (curRx - prevRx).coerceAtLeast(0L)
-                        val txSpeed = (curTx - prevTx).coerceAtLeast(0L)
-                        prevRx = curRx
-                        prevTx = curTx
-
-                        tunnelManager.publishState(
-                            TunnelConnectionState.Connected(
-                                server = server,
-                                connectedAtMillis = connectedAtMillis,
-                                effectivePort = effectivePort,
-                                rxBytes = curRx,
-                                txBytes = curTx,
-                                rxSpeedBps = rxSpeed,
-                                txSpeedBps = txSpeed,
-                                handshakeEpochMillis = latestHandshakeMillis
-                            )
-                        )
-                    }
-                }
-
-                udpReadJob.join()
-                keepaliveJob.cancel()
-                tunReadJob.cancel()
-                statsJob.cancel()
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                // Normal shutdown
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                tunnelManager.publishState(
-                    TunnelConnectionState.Error(
-                        "Ошибка туннеля: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                if (!resources.isStopping.get() && activeResourcesRef.get() === resources) {
+                    hasPublishedTerminalError = true
+                    tunnelManager.publishState(
+                        TunnelConnectionState.Error(
+                            "Ошибка туннеля: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                        )
                     )
-                )
-                stopResources()
-                ServiceCompat.stopForeground(this@WarpVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                    stopForegroundAndSelfIfActive(resources)
+                }
+            } finally {
+                resources.closeSafely()
+                if (activeResourcesRef.compareAndSet(resources, null)) {
+                    activeJobRef.set(null)
+                    if (!hasPublishedTerminalError) {
+                        tunnelManager.publishState(TunnelConnectionState.Disconnected)
+                    }
+                    runCatching {
+                        ServiceCompat.stopForeground(this@WarpVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    }
+                    runCatching { stopSelf() }
+                }
             }
         }
+        activeJobRef.set(job)
     }
 
     private fun sendDpiPaddingPackets(channel: DatagramChannel) {
@@ -407,30 +592,33 @@ class WarpVpnService : VpnService() {
         }
     }
 
-    private fun performHandshakeWithTimeout(
+    private suspend fun performHandshakeWithTimeout(
         channel: DatagramChannel,
         session: WireGuardSession,
         timeoutMs: Long,
+        resources: TunnelResources,
         onMac1: (ByteArray) -> Unit
     ): Boolean {
-        val selector = Selector.open()
+        val selector = runCatching { Selector.open() }.getOrNull() ?: return false
+        resources.setSelector(selector)
         return try {
             channel.register(selector, SelectionKey.OP_READ)
             val initPacket = session.createInitiationPacket()
             onMac1(initPacket.copyOfRange(116, 132))
-            channel.write(ByteBuffer.wrap(initPacket))
+            resources.writeUdp(channel, initPacket)
 
             val deadline = System.currentTimeMillis() + timeoutMs
             var resent = false
             val recvBuf = ByteBuffer.allocate(2048)
 
-            while (System.currentTimeMillis() < deadline) {
+            while (System.currentTimeMillis() < deadline && !resources.isStopping.get() && selector.isOpen) {
                 val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
                 if (!resent && remaining < timeoutMs / 2) {
-                    channel.write(ByteBuffer.wrap(initPacket))
+                    resources.writeUdp(channel, initPacket)
                     resent = true
                 }
-                val ready = selector.select(minOf(remaining, 350L))
+                val ready = selector.select(minOf(remaining, 250L))
+                if (resources.isStopping.get()) return false
                 if (ready > 0) {
                     selector.selectedKeys().clear()
                     recvBuf.clear()
@@ -447,7 +635,7 @@ class WarpVpnService : VpnService() {
                                 if (session.consumeCookieReply(resp, initPacket.copyOfRange(116, 132))) {
                                     val withMac2 = session.createInitiationPacket()
                                     onMac1(withMac2.copyOfRange(116, 132))
-                                    channel.write(ByteBuffer.wrap(withMac2))
+                                    resources.writeUdp(channel, withMac2)
                                 }
                             }
                         }
@@ -455,10 +643,12 @@ class WarpVpnService : VpnService() {
                 }
             }
             false
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             false
         } finally {
-            runCatching { selector.close() }
+            resources.setSelector(null)
         }
     }
 
@@ -541,19 +731,33 @@ class WarpVpnService : VpnService() {
     }
 
     private fun stopTunnelAndService() {
-        tunnelJob?.cancel()
-        tunnelJob = null
-        stopResources()
+        releaseActiveResourcesAsync()
         (application as? WarpApplication)?.tunnelManager?.publishState(TunnelConnectionState.Disconnected)
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        runCatching { stopSelf() }
     }
 
-    private fun stopResources() {
-        runCatching { udpChannel?.close() }
-        udpChannel = null
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+    private fun stopForegroundAndSelfIfActive(resources: TunnelResources) {
+        if (activeResourcesRef.get() === resources) {
+            runCatching {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            }
+            runCatching { stopSelf() }
+        }
+    }
+
+    private fun releaseActiveResourcesAsync() {
+        val prevResources = activeResourcesRef.getAndSet(null)
+        val prevJob = activeJobRef.getAndSet(null)
+        prevResources?.markStoppingAndWake()
+        prevJob?.cancel()
+        if (prevResources != null) {
+            cleanupScope.launch {
+                prevResources.closeSafely()
+            }
+        }
     }
 
     private fun promoteToForeground(notification: Notification) {
@@ -615,6 +819,7 @@ class WarpVpnService : VpnService() {
     }
 
     companion object {
+        private const val TAG = "WarpVpnService"
         private const val CHANNEL_ID = "warpgate_vpn_channel"
         private const val NOTIFICATION_ID = 4092
         const val ACTION_CONNECT = "com.example.warpgate.ACTION_VPN_CONNECT"
