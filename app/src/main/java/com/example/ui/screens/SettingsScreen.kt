@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Intent
+import android.graphics.drawable.Icon
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +33,7 @@ import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Widgets
 import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,8 +70,11 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.R
 import com.example.model.WarpDnsMode
 import com.example.model.WarpSettings
+import com.example.service.WarpQuickSettingsTileService
 import com.example.ui.WarpUiState
 import com.example.ui.theme.AlertCoral
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -130,6 +138,69 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onBackground
             )
+
+            // 0. Quick Settings Tile card
+            SectionCard(
+                icon = Icons.Rounded.Widgets,
+                title = "Плитка в шторке Android",
+                accent = TelemetryCyan
+            ) {
+                Text(
+                    text = "Добавьте WarpGate в панель быстрых настроек (рядом с Wi-Fi и фонариком), чтобы включать и отключать VPN одним нажатием.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val sbm = context.getSystemService(StatusBarManager::class.java)
+                            if (sbm == null) {
+                                onShowMessage("Опустите шторку, нажмите ✏️ и добавьте плитку WarpGate вручную.")
+                            } else {
+                                sbm.requestAddTileService(
+                                    ComponentName(context, WarpQuickSettingsTileService::class.java),
+                                    context.getString(R.string.qs_tile_label),
+                                    Icon.createWithResource(context, R.drawable.ic_qs_warpgate),
+                                    ContextCompat.getMainExecutor(context)
+                                ) { resultCode ->
+                                    when (resultCode) {
+                                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                            onShowMessage("Плитка WarpGate добавлена в шторку")
+                                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                            onShowMessage("Плитка WarpGate уже есть в шторке")
+                                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED ->
+                                            onShowMessage("Добавление отменено. Можно добавить вручную через ✏️ в шторке.")
+                                        else ->
+                                            onShowMessage("Опустите шторку, нажмите ✏️ и перетащите WarpGate.")
+                                    }
+                                }
+                            }
+                        } else {
+                            onShowMessage("Опустите шторку, нажмите ✏️ и перетащите плитку WarpGate.")
+                        }
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TelemetryCyan,
+                        contentColor = Color(0xFF001A1F)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_qs_tile_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Widgets,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Добавить в шторку",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
 
             // 1. WARP Account & Keys Card
             SectionCard(

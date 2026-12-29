@@ -6,6 +6,7 @@ import com.example.model.CountryServer
 import com.example.model.TunnelConnectionState
 import com.example.model.WarpAccountCredentials
 import com.example.model.WarpSettings
+import com.example.service.WarpQuickSettingsTileService
 import com.example.service.WarpVpnService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,22 +37,24 @@ class WarpTunnelManager(
     ): Result<Unit> {
         if (!server.isCustom && !credentials.isRegisteredWithCloudflare) {
             val err = "Профиль WARP ещё не зарегистрирован в Cloudflare API. Нажмите «Новые ключи» или проверьте доступ в интернет."
-            _state.value = TunnelConnectionState.Error(err)
+            publishState(TunnelConnectionState.Error(err))
             return Result.failure(IllegalStateException(err))
         }
         if (VpnService.prepare(context) != null) {
             val err = "Требуется системное разрешение Android на создание VPN-подключения."
-            _state.value = TunnelConnectionState.Error(err)
+            publishState(TunnelConnectionState.Error(err))
             return Result.failure(SecurityException(err))
         }
 
         pendingStartParams = StartParams(server, credentials, settings)
-        _state.value = TunnelConnectionState.Connecting(server)
+        publishState(TunnelConnectionState.Connecting(server))
         return runCatching {
             WarpVpnService.startTunnel(context)
         }.onFailure { e ->
-            _state.value = TunnelConnectionState.Error(
-                "Не удалось запустить VPN-сервис: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            publishState(
+                TunnelConnectionState.Error(
+                    "Не удалось запустить VPN-сервис: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
             )
         }
     }
@@ -60,16 +63,22 @@ class WarpTunnelManager(
         runCatching {
             WarpVpnService.stopTunnel(context)
         }
-        _state.value = TunnelConnectionState.Disconnected
+        publishState(TunnelConnectionState.Disconnected)
     }
 
     fun clearError() {
         if (_state.value is TunnelConnectionState.Error) {
-            _state.value = TunnelConnectionState.Disconnected
+            publishState(TunnelConnectionState.Disconnected)
         }
     }
 
     internal fun publishState(newState: TunnelConnectionState) {
+        val prev = _state.value
         _state.value = newState
+        val statusChanged = prev::class != newState::class ||
+            (prev is TunnelConnectionState.Connected && newState is TunnelConnectionState.Connected && prev.server.id != newState.server.id)
+        if (statusChanged) {
+            WarpQuickSettingsTileService.requestTileUpdate(context)
+        }
     }
 }

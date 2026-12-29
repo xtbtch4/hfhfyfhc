@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
@@ -68,6 +69,7 @@ import com.example.ui.theme.WarpAmber
 import com.example.ui.theme.WarpAmberContainer
 import com.example.ui.theme.WarpGateTheme
 import com.example.ui.theme.WarpGold
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 sealed class WarpDestination(
@@ -103,20 +105,40 @@ sealed class WarpDestination(
 }
 
 class MainActivity : ComponentActivity() {
+
+    private val tileToggleTrigger = MutableStateFlow(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent?.action == ACTION_TOGGLE_FROM_TILE) {
+            tileToggleTrigger.value += 1
+        }
         setContent {
             WarpGateTheme(darkTheme = true) {
-                WarpGateApp()
+                val triggerCount by tileToggleTrigger.collectAsStateWithLifecycle()
+                WarpGateApp(tileToggleTrigger = triggerCount)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == ACTION_TOGGLE_FROM_TILE) {
+            tileToggleTrigger.value += 1
+        }
+    }
+
+    companion object {
+        const val ACTION_TOGGLE_FROM_TILE = "com.example.warpgate.ACTION_TOGGLE_FROM_TILE"
     }
 }
 
 @Composable
 fun WarpGateApp(
-    viewModel: MainViewModel = viewModel()
+    viewModel: MainViewModel = viewModel(),
+    tileToggleTrigger: Int = 0
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val vpnBookState by viewModel.vpnBookState.collectAsStateWithLifecycle()
@@ -164,6 +186,17 @@ fun WarpGateApp(
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(tileToggleTrigger) {
+        if (tileToggleTrigger > 0) {
+            val prepareIntent = VpnService.prepare(context)
+            if (prepareIntent != null) {
+                vpnPermissionLauncher.launch(prepareIntent)
+            } else {
+                triggerConnection()
+            }
         }
     }
 
